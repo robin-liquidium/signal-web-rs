@@ -1,0 +1,375 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { api, connectEvents } from './lib/api';
+  import type { AuthStatus, ChatMessage, Conversation, DeviceStatus, ServerEvent } from './lib/types';
+  import LoginScreen from './lib/components/LoginScreen.svelte';
+  import LinkScreen from './lib/components/LinkScreen.svelte';
+  import Sidebar from './lib/components/Sidebar.svelte';
+  import ChatView from './lib/components/ChatView.svelte';
+  import NewChatModal from './lib/components/NewChatModal.svelte';
+  import SettingsModal from './lib/components/SettingsModal.svelte';
+
+  let auth = $state<AuthStatus | null>(null);
+  let status = $state<DeviceStatus | null>(null);
+  let wsConnected = $state(false);
+  let conversations = $state<Conversation[]>([]);
+  let activeId = $state<string | null>(null);
+  let messagesByConv = $state<Record<string, ChatMessage[]>>({});
+  let hasMoreByConv = $state<Record<string, boolean>>({});
+  let loadingOlder = $state(false);
+  let typingByConv = $state<Record<string, string[]>>({});
+  let showNewChat = $state(false);
+  let showSettings = $state(false);
+  let toast = $state<{ msg: string; error: boolean } | null>(null);
+  let theme = $state<'light' | 'dark'>('dark');
+
+  let stopWs: (() => void) | null = null;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showToast(msg: string, error = false) {
+    toast = { msg, error };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = null), 4200);
+  }
+
+  function applyTheme(t: 'light' | 'dark') {
+    theme = t;
+    document.documentElement.dataset.theme = t;
+    localStorage.setItem('signal_web_theme', t);
+  }
+
+  function sortConversations(list: Conversation[]): Conversation[] {
+    return [...list].sort((a, b) => {
+      if (a.archived !== b.archived) return a.archived ? 1 : -1;
+      const ap = a.pinned_order ?? Number.MAX_SAFE_INTEGER;
+      const bp = b.pinned_order ?? Number.MAX_SAFE_INTEGER;
+      if (ap !== bp) return ap - bp;
+      return (b.last_message_ts ?? 0) - (a.last_message_ts ?? 0);
+    });
+  }
+
+  function upsertConv(conv: Conversation) {
+    const idx = conversations.findIndex((c) => c.id === conv.id);
+    if (idx >= 0) {
+      conversations[idx] = conv;
+      conversations = sortConversations(conversations);
+    } else {
+      conversations = sortConversations([conv, ...conversations]);
+    }
+  }
+
+  function upsertMsg(msg: ChatMessage) {
+    const list = messagesByConv[msg.conversation_id] ?? [];
+    const idx = list.findIndex((m) => m.id === msg.id);
+    if (idx >= 0) {
+      const next = [...list];
+      next[idx] = msg;
+      messagesByConv = { ...messagesByConv, [msg.conversation_id]: next };
+    } else {
+      const next = [...list, msg].sort((a, b) => a.timestamp_ms - b.timestamp_ms);
+      messagesByConv = { ...messagesByConv, [msg.conversation_id]: next };
+    }
+  }
+
+  function handleEvent(ev: ServerEvent) {
+    switch (ev.type) {
+      case 'status': {
+        const wasLinked = status?.linked ?? false;
+        status = ev.status;
+        if (ev.status.linked && ev.status.state === 'connected' && !wasLinked) {
+          loadConversations();
+        }
+        break;
+      }
+      case 'link_qr':
+        if (status) {
+          status = { ...status, qr_svg: ev.qr_svg, qr_url: ev.qr_url, state: 'awaiting_qr_scan' };
+        }
+        break;
+      case 'history_transfer':
+        if (status) {
+          status = { ...status, history_transfer: ev.progress };
+        }
+        if (ev.progress.phase === 'completed') {
+          showToast(
+            `Imported ${ev.progress.messages_imported.toLocaleString()} messages from your phone`
+          );
+          loadConversations();
+        }
+        break;
+      case 'conversation_updated':
+        upsertConv(ev.conversation);
+        break;
+      case 'message_new':
+      case 'message_updated':
+        upsertMsg(ev.message);
+        if (ev.type === 'message_new' && ev.message.conversation_id === activeId && !ev.message.is_outgoing) {
+          api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
+        }
+        break;
+      case 'message_deleted': {
+        const list = messagesByConv[ev.conversation_id];
+        if (list) {
+          messagesByConv = {
+            ...messagesByConv,
+            [ev.conversation_id]: list.map((m) =>
+              m.id === ev.message_id ? { ...m, deleted: true, body: null } : m
+            ),
+          };
+        }
+        break;
+      }
+      case 'reaction_updated': {
+        const list = messagesByConv[ev.conversation_id];
+        if (list) {
+          messagesByConv = {
+            ...messagesByConv,
+            [ev.conversation_id]: list.map((m) => {
+              if (m.id !== ev.message_id) return m;
+              const filtered = m.reactions.filter((r) => r.author_aci !== ev.author_aci);
+              if (!ev.removed) {
+                filtered.push({
+                  author_aci: ev.author_aci,
+                  emoji: ev.emoji,
+                  sent_timestamp_ms: Date.now(),
+                });
+              }
+              return { ...m, reactions: filtered };
+            }),
+          };
+        }
+        break;
+      }
+      case 'receipt_updated': {
+        const list = messagesByConv[ev.conversation_id];
+        if (list) {
+          messagesByConv = {
+            ...messagesByConv,
+            [ev.conversation_id]: list.map((m) =>
+              m.id === ev.message_id ? { ...m, delivery_status: ev.delivery_status } : m
+            ),
+          };
+        }
+        break;
+      }
+      case 'typing': {
+        const cur = typingByConv[ev.conversation_id] ?? [];
+        const next = ev.started
+          ? [...new Set([...cur, ev.sender_aci])]
+          : cur.filter((s) => s !== ev.sender_aci);
+        typingByConv = { ...typingByConv, [ev.conversation_id]: next };
+        break;
+      }
+      case 'sync_completed':
+        loadConversations();
+        break;
+      case 'notice':
+        showToast(ev.message, ev.level === 'error');
+        break;
+    }
+  }
+
+  async function loadConversations() {
+    try {
+      const res = await api.listConversations();
+      conversations = sortConversations(res.conversations);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load chats', true);
+    }
+  }
+
+  async function selectConversation(id: string) {
+    activeId = id;
+    try {
+      const res = await api.listMessages(id, undefined, 60);
+      messagesByConv = { ...messagesByConv, [id]: res.messages };
+      hasMoreByConv = { ...hasMoreByConv, [id]: res.has_more };
+      const conv = conversations.find((c) => c.id === id);
+      if (conv && conv.unread_count > 0) {
+        const unreadIncoming = res.messages.filter((m) => !m.is_outgoing).slice(-10);
+        const lastSender = unreadIncoming.at(-1)?.sender_aci;
+        const tsList = unreadIncoming
+          .filter((m) => m.sender_aci === lastSender)
+          .map((m) => m.timestamp_ms);
+        await api.markRead(id, lastSender, tsList).catch(() => {});
+        upsertConv({ ...conv, unread_count: 0, marked_unread: false });
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load messages', true);
+    }
+  }
+
+  async function loadOlder() {
+    if (!activeId || loadingOlder) return;
+    const cur = messagesByConv[activeId] ?? [];
+    const oldest = cur[0]?.timestamp_ms;
+    if (!oldest) return;
+    loadingOlder = true;
+    try {
+      const res = await api.listMessages(activeId, oldest, 60);
+      messagesByConv = {
+        ...messagesByConv,
+        [activeId]: [...res.messages, ...cur],
+      };
+      hasMoreByConv = { ...hasMoreByConv, [activeId]: res.has_more };
+    } finally {
+      loadingOlder = false;
+    }
+  }
+
+  async function bootstrap() {
+    try {
+      auth = await api.authStatus();
+      if (!auth.authenticated) return;
+      status = await api.linkStatus();
+      if (status.linked && status.state === 'connected') {
+        await loadConversations();
+      }
+      if (stopWs) stopWs();
+      stopWs = connectEvents(handleEvent, (open) => (wsConnected = open));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to connect', true);
+    }
+  }
+
+  onMount(() => {
+    const saved = localStorage.getItem('signal_web_theme') as 'light' | 'dark' | null;
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    applyTheme(saved ?? (prefersDark ? 'dark' : 'light'));
+    bootstrap();
+    return () => {
+      if (stopWs) stopWs();
+    };
+  });
+
+  let activeConv = $derived(conversations.find((c) => c.id === activeId) ?? null);
+</script>
+
+{#if !auth}
+  <div class="boot"><div class="spinner"></div></div>
+{:else if !auth.authenticated}
+  <LoginScreen onSuccess={bootstrap} authMode={auth.auth_mode} />
+{:else if !status}
+  <div class="boot"><div class="spinner"></div></div>
+{:else if !status.linked || status.state === 'awaiting_qr_scan' || status.state === 'linked_syncing_history'}
+  <LinkScreen {status} onToast={showToast} />
+{:else}
+  <main class="shell" class:has-active={Boolean(activeConv)}>
+    <div class="pane-side">
+      <Sidebar
+        {conversations}
+        {activeId}
+        {status}
+        {wsConnected}
+        onSelect={selectConversation}
+        onOpenNewChat={() => (showNewChat = true)}
+        onOpenSettings={() => (showSettings = true)}
+      />
+    </div>
+    <div class="pane-main">
+      {#if activeConv}
+        <ChatView
+          conversation={activeConv}
+          messages={messagesByConv[activeConv.id] ?? []}
+          hasMore={hasMoreByConv[activeConv.id] ?? false}
+          {loadingOlder}
+          typingSenders={typingByConv[activeConv.id] ?? []}
+          onBack={() => (activeId = null)}
+          onLoadOlder={loadOlder}
+          onMessageSent={upsertMsg}
+          onToast={showToast}
+          onConversationChanged={upsertConv}
+        />
+      {:else}
+        <div class="empty-chat">
+          <div class="empty-inner">
+            <h2>Signal Web</h2>
+            <p>Select a conversation or start a new chat.</p>
+          </div>
+        </div>
+      {/if}
+    </div>
+  </main>
+
+  {#if showNewChat}
+    <NewChatModal
+      onClose={() => (showNewChat = false)}
+      onStarted={(conv) => {
+        upsertConv(conv);
+        selectConversation(conv.id);
+      }}
+      onToast={showToast}
+    />
+  {/if}
+
+  {#if showSettings}
+    <SettingsModal
+      {status}
+      {auth}
+      {theme}
+      onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
+      onClose={() => (showSettings = false)}
+      onLoggedOut={() => {
+        if (stopWs) stopWs();
+        auth = auth ? { ...auth, authenticated: false, identity: null } : null;
+      }}
+      onToast={showToast}
+    />
+  {/if}
+{/if}
+
+{#if toast}
+  <div class="toast" class:error={toast.error}>{toast.msg}</div>
+{/if}
+
+<style>
+  .boot {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .shell {
+    display: flex;
+    width: 100%;
+    height: 100%;
+  }
+  .pane-side {
+    display: flex;
+    height: 100%;
+  }
+  .pane-main {
+    flex: 1;
+    display: flex;
+    height: 100%;
+    min-width: 0;
+  }
+  .empty-chat {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    text-align: center;
+  }
+  .empty-inner h2 {
+    margin: 0 0 0.35rem;
+    color: var(--text);
+  }
+  .empty-inner p {
+    margin: 0;
+    font-size: 0.92rem;
+  }
+
+  @media (max-width: 768px) {
+    .shell:not(.has-active) .pane-main {
+      display: none;
+    }
+    .shell.has-active .pane-side {
+      display: none;
+    }
+    .pane-side {
+      width: 100%;
+    }
+  }
+</style>
