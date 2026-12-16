@@ -78,6 +78,11 @@ async fn handle_socket(
                 }
             }
             evt = rx.recv() => {
+                // Enforce exact JWT/session expiry before delivering any live event.
+                if !state.auth.is_identity_still_valid(&identity).await {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 match evt {
                     Ok(event) => {
                         if let Ok(json) = serde_json::to_string(&event)

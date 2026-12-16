@@ -4,6 +4,7 @@ mod config;
 mod crypto;
 mod db;
 mod events;
+mod push;
 mod signal;
 
 use std::net::SocketAddr;
@@ -21,6 +22,7 @@ use crate::config::Config;
 use crate::crypto::{MasterKeys, ensure_private_dir};
 use crate::db::AppStore;
 use crate::events::ServerEvent;
+use crate::push::PushService;
 use crate::signal::SignalEngineHandle;
 
 #[tokio::main]
@@ -47,6 +49,7 @@ async fn main() -> Result<()> {
     // Drop plaintext DB_KEY and ADMIN_PASSWORD immediately after startup derivation.
     drop(secrets);
 
+    let push = PushService::new(app_db.clone(), config.public_url.to_string()).await?;
     let (events_tx, _) = broadcast::channel(512);
 
     let engine = SignalEngineHandle::spawn(
@@ -54,7 +57,58 @@ async fn main() -> Result<()> {
         keys.clone(),
         app_db.clone(),
         events_tx.clone(),
+        auth.revocation_sender(),
     )?;
+
+    // Background Web Push notification dispatcher for incoming Signal messages.
+    let push_dispatcher = push.clone();
+    let push_db = app_db.clone();
+    let mut push_rx = events_tx.subscribe();
+    let push_handle = tokio::spawn(async move {
+        loop {
+            match push_rx.recv().await {
+                Ok(ServerEvent::MessageNew { message }) => {
+                    if message.is_outgoing || message.deleted {
+                        continue;
+                    }
+                    let push = push_dispatcher.clone();
+                    let db = push_db.clone();
+                    tokio::spawn(async move {
+                        let conv = db.get_conversation(&message.conversation_id).await.ok().flatten();
+                        if let Some(c) = &conv
+                            && let Some(muted_until) = c.muted_until_ms
+                            && (muted_until < 0 || muted_until > crate::db::now_ms())
+                        {
+                            return;
+                        }
+                        let (title, is_group) = match &conv {
+                            Some(c) => (c.title.clone(), c.kind == "group"),
+                            None => (
+                                message
+                                    .sender_name
+                                    .clone()
+                                    .unwrap_or_else(|| "Signal".to_string()),
+                                false,
+                            ),
+                        };
+                        push.notify_incoming_message(
+                            &message.conversation_id,
+                            &title,
+                            message.sender_name.as_deref(),
+                            is_group,
+                            message.body.as_deref(),
+                            !message.attachments.is_empty(),
+                            message.timestamp_ms,
+                        )
+                        .await;
+                    });
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 
     // Background disappearing-messages expiration reaper (every 30s).
     let reaper_db = app_db.clone();
@@ -89,6 +143,7 @@ async fn main() -> Result<()> {
         keys,
         db: app_db.clone(),
         auth,
+        push,
         engine: engine.clone(),
         ws_sem: Arc::new(Semaphore::new(32)),
     });
@@ -115,6 +170,7 @@ async fn main() -> Result<()> {
     .context("HTTP server error")?;
 
     info!("shutting down signal-web-rs cleanly");
+    push_handle.abort();
     reaper_handle.abort();
     engine.shutdown().await;
     app_db.close().await;

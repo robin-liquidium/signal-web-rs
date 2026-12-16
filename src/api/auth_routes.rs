@@ -36,6 +36,7 @@ pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
         "auth_mode": mode,
         "password_enabled": state.auth.mode().allows_password(),
         "cloudflare_enabled": state.auth.mode().allows_cloudflare(),
+        "cf_logout_url": if state.auth.mode().allows_cloudflare() { Some("/cdn-cgi/access/logout") } else { None },
     }))
 }
 
@@ -88,7 +89,9 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if !state.auth.verify_origin(&Method::POST, &headers, false) {
         return api_error(StatusCode::FORBIDDEN, "origin check failed").into_response();
     }
-    let _ = state.auth.logout(&headers).await;
+    if let Err(err) = state.auth.logout(&headers).await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+    }
     let cookie = state.auth.build_clear_cookie();
     let mut res = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {

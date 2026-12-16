@@ -4,6 +4,9 @@ import type {
   Contact,
   Conversation,
   DeviceStatus,
+  PushConfig,
+  PushDeliveryReport,
+  PushPreviewMode,
   SearchHit,
   ServerEvent,
 } from './types';
@@ -163,6 +166,31 @@ export const api = {
     if (conversationId) qs.set('conversation_id', conversationId);
     return request<{ results: SearchHit[] }>(`/api/search?${qs.toString()}`);
   },
+
+  pushConfig: () => request<PushConfig>('/api/push/config'),
+  pushSubscribe: (body: {
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    preview_mode: PushPreviewMode;
+  }) =>
+    request<{ ok: boolean }>('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  pushUnsubscribe: (endpoint: string) =>
+    request<{ ok: boolean }>('/api/push/unsubscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    }),
+  pushTest: (endpoint?: string | null) =>
+    request<{ ok: boolean; results: PushDeliveryReport[] }>('/api/push/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint: endpoint || undefined }),
+    }),
 };
 
 export function connectEvents(

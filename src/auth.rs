@@ -60,12 +60,23 @@ struct JwkKey {
 
 #[derive(Debug, Deserialize)]
 struct CfAccessClaims {
-    #[allow(dead_code)]
     aud: serde_json::Value,
     iss: String,
     sub: Option<String>,
     email: Option<String>,
     exp: usize,
+}
+
+impl CfAccessClaims {
+    fn aud_matches(&self, expected: &str) -> bool {
+        match &self.aud {
+            serde_json::Value::String(s) => s == expected,
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s == expected)),
+            _ => false,
+        }
+    }
 }
 
 struct CachedJwks {
@@ -113,21 +124,27 @@ impl AuthService {
                     .hash_password(plain.as_str().as_bytes(), &salt)
                     .map_err(|e| anyhow::anyhow!("failed to hash ADMIN_PASSWORD: {e}"))?
                     .to_string();
-                db.kv_set(KV_ADMIN_PASSWORD_HASH, &hash).await?;
-                if previous_hash.is_some() {
-                    info!("ADMIN_PASSWORD changed; revoking existing browser sessions");
-                    let _ = db.delete_all_sessions().await;
+                let revoke = previous_hash.is_some();
+                if revoke {
+                    info!("ADMIN_PASSWORD changed; atomically revoking existing browser sessions");
                 }
+                db.rotate_password_hash_and_revoke_sessions(KV_ADMIN_PASSWORD_HASH, &hash, revoke)
+                    .await?;
                 resolved_hash = Some(hash);
             }
         } else if let Some(explicit_hash) = &resolved_hash
             && previous_hash.as_deref() != Some(explicit_hash.as_str())
         {
-            db.kv_set(KV_ADMIN_PASSWORD_HASH, explicit_hash).await?;
-            if previous_hash.is_some() {
-                info!("ADMIN_PASSWORD_HASH changed; revoking existing browser sessions");
-                let _ = db.delete_all_sessions().await;
+            let revoke = previous_hash.is_some();
+            if revoke {
+                info!("ADMIN_PASSWORD_HASH changed; atomically revoking existing browser sessions");
             }
+            db.rotate_password_hash_and_revoke_sessions(
+                KV_ADMIN_PASSWORD_HASH,
+                explicit_hash,
+                revoke,
+            )
+            .await?;
         }
 
         if resolved_hash.is_none() {
@@ -171,6 +188,10 @@ impl AuthService {
 
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<RevocationEvent> {
         self.revocation_tx.subscribe()
+    }
+
+    pub fn revocation_sender(&self) -> broadcast::Sender<RevocationEvent> {
+        self.revocation_tx.clone()
     }
 
     pub fn extract_client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
@@ -339,6 +360,7 @@ impl AuthService {
 
     pub async fn logout_all(&self) -> Result<()> {
         self.db.delete_all_sessions().await?;
+        self.db.delete_all_push_subscriptions().await?;
         let _ = self.revocation_tx.send(RevocationEvent::All);
         Ok(())
     }
@@ -416,10 +438,14 @@ impl AuthService {
         validation.set_issuer(&[team_domain]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
+        validation.leeway = 0;
 
         let data = decode::<CfAccessClaims>(token, &decoding_key, &validation)
             .context("verify CF Access JWT signature/claims")?;
 
+        if !data.claims.aud_matches(expected_aud) {
+            bail!("CF Access JWT audience mismatch");
+        }
         if data.claims.iss.trim_end_matches('/') != team_domain {
             bail!("CF Access JWT issuer mismatch");
         }

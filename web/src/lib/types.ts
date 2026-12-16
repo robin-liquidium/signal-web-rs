@@ -4,6 +4,21 @@ export interface AuthStatus {
   auth_mode: 'password' | 'cloudflare' | 'both';
   password_enabled: boolean;
   cloudflare_enabled: boolean;
+  cf_logout_url?: string | null;
+}
+
+export type PushPreviewMode = 'full' | 'sender_only' | 'generic';
+
+export interface PushConfig {
+  vapid_public_key: string;
+  subscription_count: number;
+}
+
+export interface PushDeliveryReport {
+  endpoint_host: string;
+  status: number;
+  ok: boolean;
+  error?: string | null;
 }
 
 export type HistoryTransferPhase =

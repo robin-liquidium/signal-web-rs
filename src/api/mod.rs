@@ -2,6 +2,7 @@ pub mod auth_routes;
 pub mod chat_routes;
 pub mod link_routes;
 pub mod media_routes;
+pub mod push_routes;
 pub mod ws;
 
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use crate::auth::AuthService;
 use crate::config::Config;
 use crate::crypto::MasterKeys;
 use crate::db::AppStore;
+use crate::push::PushService;
 use crate::signal::SignalEngineHandle;
 
 #[derive(Embed)]
@@ -34,6 +36,7 @@ pub struct AppState {
     pub keys: MasterKeys,
     pub db: AppStore,
     pub auth: Arc<AuthService>,
+    pub push: Arc<PushService>,
     pub engine: SignalEngineHandle,
     pub ws_sem: Arc<Semaphore>,
 }
@@ -88,6 +91,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(media_routes::get_conversation_avatar),
         )
         .route("/api/attachments/{id}", get(media_routes::get_attachment))
+        .route("/api/push/config", get(push_routes::get_config))
+        .route("/api/push/subscribe", post(push_routes::subscribe))
+        .route("/api/push/unsubscribe", post(push_routes::unsubscribe))
+        .route("/api/push/test", post(push_routes::send_test))
         .route("/api/ws", get(ws::ws_handler))
         .merge(send_message_route)
         .layer(middleware::from_fn_with_state(
@@ -164,7 +171,7 @@ async fn security_headers_middleware(
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self'; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
     if is_api && !headers.contains_key(header::CACHE_CONTROL) {
@@ -193,16 +200,20 @@ async fn serve_spa(uri: Uri) -> Response {
 
     match file {
         Some(content) => {
-            let mime = mime_guess::from_path(served_path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
+            let mime = if served_path == "manifest.webmanifest" {
+                "application/manifest+json".to_string()
+            } else {
+                mime_guess::from_path(served_path)
+                    .first_or_octet_stream()
+                    .essence_str()
+                    .to_string()
+            };
             let cache = if served_path.starts_with("assets/") {
                 "public, max-age=31536000, immutable"
             } else {
                 "no-cache"
             };
-            (
+            let mut res = (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, mime),
@@ -210,7 +221,14 @@ async fn serve_spa(uri: Uri) -> Response {
                 ],
                 content.data.into_owned(),
             )
-                .into_response()
+                .into_response();
+            if served_path == "sw.js" {
+                res.headers_mut().insert(
+                    header::HeaderName::from_static("service-worker-allowed"),
+                    HeaderValue::from_static("/"),
+                );
+            }
+            res
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -270,14 +288,24 @@ mod tests {
             .await
             .unwrap();
         let auth = AuthService::new(&config, &secrets, db.clone()).await.unwrap();
+        let push = PushService::new(db.clone(), config.public_url.to_string())
+            .await
+            .unwrap();
         let (events_tx, _) = broadcast::channel(32);
-        let engine =
-            SignalEngineHandle::spawn(config.clone(), keys.clone(), db.clone(), events_tx).unwrap();
+        let engine = SignalEngineHandle::spawn(
+            config.clone(),
+            keys.clone(),
+            db.clone(),
+            events_tx,
+            auth.revocation_sender(),
+        )
+        .unwrap();
         let state = Arc::new(AppState {
             config,
             keys,
             db,
             auth,
+            push,
             engine,
             ws_sem: Arc::new(Semaphore::new(32)),
         });

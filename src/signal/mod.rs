@@ -33,6 +33,7 @@ use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, mpsc, oneshot, wa
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::auth::RevocationEvent;
 use crate::config::Config;
 use crate::crypto::{MasterKeys, ensure_private_dir, write_private_file_atomic};
 use crate::db::{
@@ -149,6 +150,7 @@ impl SignalEngineHandle {
         keys: MasterKeys,
         app_db: AppStore,
         events_tx: broadcast::Sender<ServerEvent>,
+        revocation_tx: broadcast::Sender<RevocationEvent>,
     ) -> Result<Self> {
         sweep_stale_transfer_files(&config.data_dir);
 
@@ -171,6 +173,7 @@ impl SignalEngineHandle {
         let status_clone = status.clone();
         let reg_clone = reg_snapshot.clone();
         let events_clone = events_tx.clone();
+        let rev_clone = revocation_tx;
         let alive_clone = alive.clone();
         let cfg_clone = config.clone();
         let keys_clone = keys.clone();
@@ -193,6 +196,7 @@ impl SignalEngineHandle {
                         status_clone,
                         reg_clone,
                         events_clone,
+                        rev_clone,
                         cmd_rx,
                     )
                     .await;
@@ -692,9 +696,14 @@ impl SignalEngineHandle {
             .await
             .context("write attachment task panicked")??;
 
-        self.app_db
+        let updated = self
+            .app_db
             .mark_attachment_downloaded(attachment_id, &blob_rel, plaintext.len() as i64)
             .await?;
+        if !updated {
+            let _ = tokio::fs::remove_file(&blob_path).await;
+            bail!("attachment is no longer available");
+        }
 
         Ok(plaintext)
     }
@@ -718,6 +727,7 @@ struct EngineCtx {
     status: Arc<RwLock<DeviceStatus>>,
     reg_snapshot: Arc<RwLock<Option<RegistrationData>>>,
     events_tx: broadcast::Sender<ServerEvent>,
+    revocation_tx: broadcast::Sender<RevocationEvent>,
 }
 
 impl EngineCtx {
@@ -781,6 +791,7 @@ impl EngineCtx {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_engine_loop(
     config: Config,
     keys: MasterKeys,
@@ -788,6 +799,7 @@ async fn run_engine_loop(
     status: Arc<RwLock<DeviceStatus>>,
     reg_snapshot: Arc<RwLock<Option<RegistrationData>>>,
     events_tx: broadcast::Sender<ServerEvent>,
+    revocation_tx: broadcast::Sender<RevocationEvent>,
     mut cmd_rx: mpsc::Receiver<EngineCommand>,
 ) {
     let ctx = Arc::new(EngineCtx {
@@ -797,6 +809,7 @@ async fn run_engine_loop(
         status,
         reg_snapshot,
         events_tx,
+        revocation_tx,
     });
 
     let mut store = match ctx.open_presage_store().await {
@@ -852,16 +865,7 @@ async fn run_engine_loop(
                         let msg = err.to_string();
                         if is_unlinked_auth_error(&msg) {
                             warn!("Signal rejected credentials (device removed from phone)");
-                            let _ = wipe_local_account(&ctx, &mut store).await;
-                            ctx.update_status(|s| {
-                                s.state = LinkState::Unlinked;
-                                s.linked = false;
-                                s.phone_number = None;
-                                s.aci = None;
-                                s.device_id = None;
-                                s.last_error = Some("Device was unlinked from your phone".into());
-                            })
-                            .await;
+                            handle_remote_unlink_wipe(&ctx, &mut store).await;
                             continue;
                         }
                         warn!(error = %err, "storage service sync failed");
@@ -915,9 +919,7 @@ async fn run_engine_loop(
                     }
                 }
                 ConnectedExit::RemoteUnlinked => {
-                    let _ = wipe_local_account(&ctx, &mut store).await;
-                    mark_unlinked_status(&ctx, Some("Device was unlinked from your phone".into()))
-                        .await;
+                    handle_remote_unlink_wipe(&ctx, &mut store).await;
                 }
                 ConnectedExit::Unlinked => {
                     mark_unlinked_status(&ctx, None).await;
@@ -997,15 +999,49 @@ async fn mark_unlinked_status(ctx: &EngineCtx, last_error: Option<String>) {
     .await;
 }
 
+async fn handle_remote_unlink_wipe(ctx: &EngineCtx, store: &mut SqliteStore) {
+    match wipe_local_account(ctx, store).await {
+        Ok(()) => {
+            mark_unlinked_status(ctx, Some("Device was unlinked from your phone".into())).await;
+        }
+        Err(err) => {
+            error!(error = %err, "local account wipe failed after remote unlink");
+            *ctx.reg_snapshot.write().await = None;
+            let _ = ctx.revocation_tx.send(RevocationEvent::All);
+            ctx.update_status(|s| {
+                s.state = LinkState::Error;
+                s.linked = false;
+                s.phone_number = None;
+                s.aci = None;
+                s.device_id = None;
+                s.last_error = Some(format!(
+                    "Device was unlinked from your phone, but local data wipe failed: {err}"
+                ));
+            })
+            .await;
+        }
+    }
+}
+
 async fn wipe_local_account(ctx: &EngineCtx, store: &mut SqliteStore) -> Result<()> {
-    let _ = store.clear_registration().await;
-    let _ = store.clear_contents().await;
-    let _ = store.clear_profiles().await;
+    store
+        .clear_registration()
+        .await
+        .map_err(|e| anyhow!("clear presage registration: {e}"))?;
+    store
+        .clear_contents()
+        .await
+        .map_err(|e| anyhow!("clear presage contents: {e}"))?;
+    store
+        .clear_profiles()
+        .await
+        .map_err(|e| anyhow!("clear presage profiles: {e}"))?;
     ctx.app_db.clear_signal_data().await?;
     ctx.purge_attachment_blobs();
     ctx.purge_avatar_blobs();
     sweep_stale_transfer_files(&ctx.config.data_dir);
     *ctx.reg_snapshot.write().await = None;
+    let _ = ctx.revocation_tx.send(RevocationEvent::All);
     Ok(())
 }
 
@@ -1065,7 +1101,9 @@ async fn perform_linking_and_history(
     cmd_rx: &mut mpsc::Receiver<EngineCommand>,
 ) -> Result<Option<Manager<SqliteStore, presage::manager::Registered>>> {
     // Ensure any previous account's leftover data is purged before linking a new device.
-    let _ = wipe_local_account(ctx, &mut store).await;
+    wipe_local_account(ctx, &mut store)
+        .await
+        .context("failed to wipe previous account data before linking")?;
 
     ctx.update_status(|s| {
         s.state = LinkState::AwaitingQrScan;
@@ -1533,7 +1571,7 @@ async fn sync_and_mirror(
                 None
             };
             ctx.app_db
-                .upsert_contact(&ContactRecord {
+                .upsert_contact_authoritative(&ContactRecord {
                     aci: aci.clone(),
                     pni: None,
                     phone_number: phone.clone(),
@@ -1622,12 +1660,33 @@ async fn sync_and_mirror(
     Ok((contacts_count, groups_count))
 }
 
+async fn verify_incoming_group_member(
+    mgr: &Manager<SqliteStore, presage::manager::Registered>,
+    master_key_bytes: Option<&[u8]>,
+    sender_sid: ServiceId,
+) -> bool {
+    let Some(mk) = master_key_bytes else {
+        return false;
+    };
+    let Ok(mk_arr) = <[u8; 32]>::try_from(mk) else {
+        return false;
+    };
+    let ServiceId::Aci(sender_aci) = sender_sid else {
+        return false;
+    };
+    match mgr.store().group(mk_arr).await {
+        Ok(Some(group)) => group.is_member(&sender_aci),
+        _ => false,
+    }
+}
+
 async fn handle_incoming_content(
     ctx: &EngineCtx,
     mgr: &Manager<SqliteStore, presage::manager::Registered>,
     content: Content,
 ) -> Result<()> {
-    let own_aci = mgr.registration_data().service_ids.aci().service_id_string();
+    let own_aci_id = mgr.registration_data().service_ids.aci();
+    let own_aci = own_aci_id.service_id_string();
     let sender_sid = content.metadata.sender;
     let sender_aci = sender_sid.service_id_string();
     let received_ms = now_ms();
@@ -1635,15 +1694,11 @@ async fn handle_incoming_content(
 
     match content.body {
         ContentBody::DataMessage(dm) => {
-            // Verify group membership when receiving a GroupV2 message if we hold authoritative group state.
+            // Fail closed on GroupV2 messages: require authoritative local group state and current membership.
             if let Some(gv2) = &dm.group_v2
-                && let Some(mk) = &gv2.master_key
-                && let Ok(mk_arr) = <[u8; 32]>::try_from(mk.as_slice())
-                && let Ok(Some(group)) = mgr.store().group(mk_arr).await
-                && let ServiceId::Aci(sender_aci_id) = sender_sid
-                && !group.is_member(&sender_aci_id)
+                && !verify_incoming_group_member(mgr, gv2.master_key.as_deref(), sender_sid).await
             {
-                warn!(sender = %sender_aci, "dropping group message from non-member");
+                warn!(sender = %sender_aci, "dropping group message from unauthorized or unknown group");
                 return Ok(());
             }
 
@@ -1655,6 +1710,13 @@ async fn handle_incoming_content(
         ContentBody::EditMessage(edit) => {
             let target_ts = edit.target_sent_timestamp.unwrap_or(0) as i64;
             if let Some(dm) = edit.data_message {
+                if let Some(gv2) = &dm.group_v2
+                    && !verify_incoming_group_member(mgr, gv2.master_key.as_deref(), sender_sid)
+                        .await
+                {
+                    warn!(sender = %sender_aci, "dropping group edit from unauthorized or unknown group");
+                    return Ok(());
+                }
                 let conv_id = resolve_dm_conversation(ctx, &dm, &sender_aci, &own_aci).await?;
                 let target_id = make_message_id(&conv_id, &sender_aci, target_ts);
                 if let Some(new_body) = dm.body.as_deref()
@@ -1669,6 +1731,11 @@ async fn handle_incoming_content(
             }
         }
         ContentBody::SynchronizeMessage(sync) => {
+            // Strictly require sync messages to originate from our own linked account ACI.
+            if sender_sid != ServiceId::Aci(own_aci_id) {
+                warn!(sender = %sender_aci, "dropping SynchronizeMessage from non-self sender");
+                return Ok(());
+            }
             match sync.content {
                 Some(sync_message::Content::Sent(sent)) => {
                     let ts = sent.timestamp.unwrap_or(meta_ts) as i64;
@@ -1765,7 +1832,20 @@ async fn handle_incoming_content(
             let conv_id = if let Some(gid) = typing.group_id.as_deref() {
                 let gv2_hex = hex::encode(gid);
                 match ctx.app_db.find_conversation_by_group_v2_id(&gv2_hex).await? {
-                    Some(cid) => cid,
+                    Some(cid) => {
+                        let mk = ctx.app_db.get_group_master_key(&cid).await?;
+                        if !verify_incoming_group_member(
+                            mgr,
+                            mk.as_ref().map(|a| a.as_slice()),
+                            sender_sid,
+                        )
+                        .await
+                        {
+                            warn!(sender = %sender_aci, "dropping group typing from non-member");
+                            return Ok(());
+                        }
+                        cid
+                    }
                     None => return Ok(()),
                 }
             } else {
@@ -2467,6 +2547,25 @@ async fn send_typing_impl(
     Ok(())
 }
 
+fn looks_like_signal_username(raw: &str) -> bool {
+    if raw.starts_with('@') {
+        return true;
+    }
+    if raw.starts_with('+') || raw.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some((base, disc)) = raw.rsplit_once('.') {
+        !base.is_empty()
+            && disc.len() >= 2
+            && disc.chars().all(|c| c.is_ascii_digit())
+            && base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    } else {
+        false
+    }
+}
+
 async fn start_chat_impl(
     ctx: &EngineCtx,
     mgr: &mut Manager<SqliteStore, presage::manager::Registered>,
@@ -2486,18 +2585,47 @@ async fn start_chat_impl(
                 .await?
                 .unwrap_or_else(|| s.clone());
             (s, name, None, None)
+        } else if looks_like_signal_username(trimmed) {
+            // Always resolve explicit Signal usernames live so stale cached usernames or
+            // spoofed contact display names cannot hijack a reassigned username.
+            let uname = trimmed.trim_start_matches('@');
+            let aci = mgr
+                .lookup_username(uname)
+                .await
+                .map_err(|e| anyhow!("Signal username lookup failed for '{uname}': {e}"))?
+                .ok_or_else(|| anyhow!("Signal username '{uname}' not found"))?;
+            let aci_s = aci.service_id_string();
+            let name = ctx
+                .app_db
+                .contact_display_name(&aci_s)
+                .await?
+                .unwrap_or_else(|| uname.to_string());
+            (aci_s, name, None, Some(uname.to_string()))
+        } else if trimmed.starts_with('+') {
+            if let Some(found) = ctx
+                .app_db
+                .list_contacts()
+                .await?
+                .into_iter()
+                .find(|c| c.phone_number.as_deref() == Some(trimmed))
+            {
+                (
+                    found.aci,
+                    found.display_name,
+                    found.phone_number,
+                    found.username,
+                )
+            } else {
+                bail!(
+                    "phone number '{trimmed}' not found in synced contacts (build with --features cdsi for arbitrary phone discovery, or enter a Signal username like name.01)"
+                );
+            }
         } else if let Some(found) = ctx
             .app_db
             .list_contacts()
             .await?
             .into_iter()
-            .find(|c| {
-                c.phone_number.as_deref() == Some(trimmed)
-                    || c.username
-                        .as_deref()
-                        .is_some_and(|u| u.eq_ignore_ascii_case(trimmed.trim_start_matches('@')))
-                    || c.display_name.eq_ignore_ascii_case(trimmed)
-            })
+            .find(|c| c.display_name.eq_ignore_ascii_case(trimmed))
         {
             (
                 found.aci,
@@ -2505,23 +2633,18 @@ async fn start_chat_impl(
                 found.phone_number,
                 found.username,
             )
-        } else if !trimmed.starts_with('+') {
-            let uname = trimmed.trim_start_matches('@');
+        } else {
             let aci = mgr
-                .lookup_username(uname)
+                .lookup_username(trimmed)
                 .await
-                .map_err(|e| anyhow!("Signal username lookup failed for '{uname}': {e}"))?
-                .ok_or_else(|| anyhow!("Signal username '{uname}' not found"))?;
+                .map_err(|e| anyhow!("Signal username lookup failed for '{trimmed}': {e}"))?
+                .ok_or_else(|| anyhow!("Signal contact or username '{trimmed}' not found"))?;
             (
                 aci.service_id_string(),
-                uname.to_string(),
+                trimmed.to_string(),
                 None,
-                Some(uname.to_string()),
+                Some(trimmed.to_string()),
             )
-        } else {
-            bail!(
-                "phone number '{trimmed}' not found in synced contacts (build with --features cdsi for arbitrary phone discovery, or enter a Signal username like name.01)"
-            );
         };
 
     let conv_id = format!("contact:{aci_str}");

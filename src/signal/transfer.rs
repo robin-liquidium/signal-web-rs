@@ -140,9 +140,27 @@ pub async fn poll_transfer_archive_once(
     match response.status() {
         reqwest::StatusCode::NO_CONTENT => Ok(None),
         reqwest::StatusCode::OK => {
-            let bytes = response.bytes().await.context("read transfer_archive body")?;
+            // Cap the JSON locator response body (64 KiB) to prevent unbounded memory buffering.
+            const MAX_POLL_BODY_BYTES: usize = 64 * 1024;
+            if let Some(len) = response.content_length()
+                && len > MAX_POLL_BODY_BYTES as u64
+            {
+                bail!("transfer_archive response exceeds {MAX_POLL_BODY_BYTES} byte limit");
+            }
+            let mut body = Vec::new();
+            let mut resp = response;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .context("read transfer_archive chunk")?
+            {
+                if body.len().saturating_add(chunk.len()) > MAX_POLL_BODY_BYTES {
+                    bail!("transfer_archive response exceeds {MAX_POLL_BODY_BYTES} byte limit");
+                }
+                body.extend_from_slice(&chunk);
+            }
             let parsed: TransferArchiveResponse =
-                serde_json::from_slice(&bytes).context("parse transfer_archive JSON")?;
+                serde_json::from_slice(&body).context("parse transfer_archive JSON")?;
             Ok(Some(parsed.into()))
         }
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {

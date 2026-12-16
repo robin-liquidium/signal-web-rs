@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, connectEvents } from './lib/api';
+  import {
+    notifySwActiveChat,
+    registerServiceWorker,
+    syncExistingPushSubscription,
+  } from './lib/push';
   import type { AuthStatus, ChatMessage, Conversation, DeviceStatus, ServerEvent } from './lib/types';
   import LoginScreen from './lib/components/LoginScreen.svelte';
   import LinkScreen from './lib/components/LinkScreen.svelte';
@@ -226,9 +231,15 @@
     try {
       auth = await api.authStatus();
       if (!auth.authenticated) return;
+      registerServiceWorker().then(() => syncExistingPushSubscription());
       status = await api.linkStatus();
       if (status.linked && status.state === 'connected') {
         await loadConversations();
+        const urlChat = new URLSearchParams(window.location.search).get('chat');
+        if (urlChat && conversations.some((c) => c.id === urlChat)) {
+          await selectConversation(urlChat);
+          window.history.replaceState({}, '', '/');
+        }
       }
       if (stopWs) stopWs();
       stopWs = connectEvents(handleEvent, (open) => (wsConnected = open));
@@ -237,12 +248,35 @@
     }
   }
 
+  $effect(() => {
+    notifySwActiveChat(activeId, document.visibilityState === 'visible');
+  });
+
   onMount(() => {
     const saved = localStorage.getItem('signal_web_theme') as 'light' | 'dark' | null;
     const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     applyTheme(saved ?? (prefersDark ? 'dark' : 'light'));
     bootstrap();
+
+    const onVisibility = () => {
+      notifySwActiveChat(activeId, document.visibilityState === 'visible');
+    };
+    const onSwMessage = (ev: MessageEvent) => {
+      const data = ev.data;
+      if (data && data.type === 'open_chat' && typeof data.conversation_id === 'string') {
+        selectConversation(data.conversation_id);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
       if (stopWs) stopWs();
     };
   });

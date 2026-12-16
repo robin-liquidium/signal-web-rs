@@ -156,6 +156,17 @@ pub struct SearchHit {
     pub segments: Vec<SearchSegment>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushSubscriptionRecord {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub preview_mode: String,
+    pub user_agent: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMessage {
     pub id: String,
@@ -293,6 +304,33 @@ impl AppStore {
         Ok(())
     }
 
+    /// Atomically update the stored password hash and revoke all browser sessions when rotating.
+    pub async fn rotate_password_hash_and_revoke_sessions(
+        &self,
+        key: &str,
+        hash: &str,
+        revoke_sessions: bool,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(hash)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?;
+        if revoke_sessions {
+            sqlx::query("DELETE FROM sessions").execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM push_subscriptions")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     // --- Sessions ---
 
     pub async fn create_session(
@@ -381,7 +419,29 @@ impl AppStore {
     // --- Contacts ---
 
     pub async fn upsert_contact(&self, contact: &ContactRecord) -> Result<()> {
-        sqlx::query(
+        self.upsert_contact_inner(contact, false).await
+    }
+
+    /// Authoritative contact sync: replaces mutable phone/username fields so reassigned
+    /// numbers or cleared usernames do not remain bound to a former owner.
+    pub async fn upsert_contact_authoritative(&self, contact: &ContactRecord) -> Result<()> {
+        self.upsert_contact_inner(contact, true).await
+    }
+
+    async fn upsert_contact_inner(&self, contact: &ContactRecord, authoritative: bool) -> Result<()> {
+        let sql = if authoritative {
+            "INSERT INTO contacts (aci, pni, phone_number, username, display_name, profile_key_b64, avatar_path, blocked, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(aci) DO UPDATE SET
+               pni = COALESCE(excluded.pni, contacts.pni),
+               phone_number = excluded.phone_number,
+               username = excluded.username,
+               display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE contacts.display_name END,
+               profile_key_b64 = COALESCE(excluded.profile_key_b64, contacts.profile_key_b64),
+               avatar_path = COALESCE(excluded.avatar_path, contacts.avatar_path),
+               blocked = MAX(contacts.blocked, excluded.blocked),
+               updated_at = excluded.updated_at"
+        } else {
             "INSERT INTO contacts (aci, pni, phone_number, username, display_name, profile_key_b64, avatar_path, blocked, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(aci) DO UPDATE SET
@@ -392,19 +452,20 @@ impl AppStore {
                profile_key_b64 = COALESCE(excluded.profile_key_b64, contacts.profile_key_b64),
                avatar_path = COALESCE(excluded.avatar_path, contacts.avatar_path),
                blocked = MAX(contacts.blocked, excluded.blocked),
-               updated_at = excluded.updated_at",
-        )
-        .bind(&contact.aci)
-        .bind(&contact.pni)
-        .bind(&contact.phone_number)
-        .bind(&contact.username)
-        .bind(&contact.display_name)
-        .bind(&contact.profile_key_b64)
-        .bind(&contact.avatar_path)
-        .bind(if contact.blocked { 1i64 } else { 0i64 })
-        .bind(contact.updated_at)
-        .execute(&self.pool)
-        .await?;
+               updated_at = excluded.updated_at"
+        };
+        sqlx::query(sql)
+            .bind(&contact.aci)
+            .bind(&contact.pni)
+            .bind(&contact.phone_number)
+            .bind(&contact.username)
+            .bind(&contact.display_name)
+            .bind(&contact.profile_key_b64)
+            .bind(&contact.avatar_path)
+            .bind(if contact.blocked { 1i64 } else { 0i64 })
+            .bind(contact.updated_at)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1045,6 +1106,14 @@ impl AppStore {
                 blob_paths.push(r.get::<String, _>(0));
             }
 
+            let mut tomb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR IGNORE INTO expired_message_tombstones (message_id, expired_at_ms) ",
+            );
+            tomb.push_values(chunk, |mut b, id| {
+                b.push_bind(id).push_bind(now);
+            });
+            tomb.build().execute(&mut *tx).await?;
+
             let mut del = sqlx::QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM messages WHERE id IN (");
             {
                 let mut sep = del.separated(", ");
@@ -1200,23 +1269,33 @@ impl AppStore {
         }))
     }
 
+    /// Returns `Ok(true)` if the attachment's parent message is still live and the row was updated.
+    /// Returns `Ok(false)` if the message was deleted or expired while downloading.
     pub async fn mark_attachment_downloaded(
         &self,
         attachment_id: &str,
         local_blob_path: &str,
         size_bytes: i64,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        let now = now_ms();
+        let res = sqlx::query(
             "UPDATE attachments
              SET local_blob_path = ?2, downloaded = 1, download_error = NULL, size_bytes = COALESCE(size_bytes, ?3)
-             WHERE id = ?1",
+             WHERE id = ?1
+               AND EXISTS (
+                 SELECT 1 FROM messages m
+                 WHERE m.id = attachments.message_id
+                   AND m.deleted = 0
+                   AND (m.expires_in_seconds IS NULL OR m.expires_in_seconds <= 0 OR m.expire_start_ms IS NULL OR (m.expire_start_ms + m.expires_in_seconds * 1000) > ?4)
+               )",
         )
         .bind(attachment_id)
         .bind(local_blob_path)
         .bind(size_bytes)
+        .bind(now)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn mark_attachment_error(&self, attachment_id: &str, err: &str) -> Result<()> {
@@ -1307,19 +1386,94 @@ impl AppStore {
             .collect())
     }
 
+    // --- Web Push Subscriptions ---
+
+    pub async fn upsert_push_subscription(
+        &self,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+        preview_mode: &str,
+        user_agent: Option<&str>,
+    ) -> Result<()> {
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, preview_mode, user_agent, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(endpoint) DO UPDATE SET
+               p256dh = excluded.p256dh,
+               auth = excluded.auth,
+               preview_mode = excluded.preview_mode,
+               user_agent = COALESCE(excluded.user_agent, push_subscriptions.user_agent),
+               updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(endpoint)
+        .bind(p256dh)
+        .bind(auth)
+        .bind(preview_mode)
+        .bind(user_agent)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_push_subscription(&self, endpoint: &str) -> Result<()> {
+        sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = ?1")
+            .bind(endpoint)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_all_push_subscriptions(&self) -> Result<()> {
+        sqlx::query("DELETE FROM push_subscriptions")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_push_subscriptions(&self) -> Result<Vec<PushSubscriptionRecord>> {
+        let rows = sqlx::query(
+            "SELECT endpoint, p256dh, auth, preview_mode, user_agent, created_at_ms, updated_at_ms
+             FROM push_subscriptions ORDER BY updated_at_ms DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PushSubscriptionRecord {
+                endpoint: r.get(0),
+                p256dh: r.get(1),
+                auth: r.get(2),
+                preview_mode: r.get(3),
+                user_agent: r.get(4),
+                created_at_ms: r.get(5),
+                updated_at_ms: r.get(6),
+            })
+            .collect())
+    }
+
     pub async fn clear_signal_data(&self) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM reactions").execute(&mut *tx).await?;
         sqlx::query("DELETE FROM attachments").execute(&mut *tx).await?;
-        // Fast O(1) FTS bulk clear via external-content delete-all command, then wipe rows.
+        // Delete messages first so rowid-keyed FTS delete triggers run against a consistent index,
+        // then rebuild/clear FTS cleanly.
+        sqlx::query("DELETE FROM messages").execute(&mut *tx).await?;
         sqlx::query("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')")
             .execute(&mut *tx)
             .await?;
-        // Drop triggers temporarily inside tx? No — with rowid triggers, delete-all followed by
-        // deleting messages still runs triggers cleanly, or simply delete messages directly (now O(N log N)).
-        sqlx::query("DELETE FROM messages").execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM expired_message_tombstones")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM conversations").execute(&mut *tx).await?;
         sqlx::query("DELETE FROM contacts").execute(&mut *tx).await?;
+        // Revoke browser sessions and push subscriptions when unlinking/replacing a Signal account.
+        sqlx::query("DELETE FROM push_subscriptions")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sessions").execute(&mut *tx).await?;
         tx.commit().await?;
         let _ = sqlx::query("VACUUM").execute(&self.pool).await;
         Ok(())
@@ -1331,29 +1485,23 @@ async fn insert_message_in_tx(
     msg: &NewMessage,
     attachments: &[NewAttachment],
 ) -> Result<bool> {
+    // Never resurrect a previously reaped disappearing message on redelivery.
+    let expired_tomb =
+        sqlx::query("SELECT 1 FROM expired_message_tombstones WHERE message_id = ?1")
+            .bind(&msg.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if expired_tomb.is_some() {
+        return Ok(false);
+    }
+
     let existing = sqlx::query("SELECT deleted FROM messages WHERE id = ?1")
         .bind(&msg.id)
         .fetch_optional(&mut **tx)
         .await?;
 
-    if let Some(row) = existing {
-        // Never resurrect a tombstoned message on replay.
-        if row.get::<i64, _>(0) != 0 {
-            return Ok(false);
-        }
-        sqlx::query(
-            "UPDATE messages SET
-               body = COALESCE(?2, body),
-               sender_name = COALESCE(?3, sender_name),
-               edited = MAX(edited, ?4)
-             WHERE id = ?1",
-        )
-        .bind(&msg.id)
-        .bind(&msg.body)
-        .bind(&msg.sender_name)
-        .bind(if msg.edited { 1i64 } else { 0i64 })
-        .execute(&mut **tx)
-        .await?;
+    if existing.is_some() {
+        // Treat duplicate message IDs as idempotent replays; legitimate edits go through edit_message_body.
         return Ok(false);
     }
 
@@ -1649,6 +1797,80 @@ mod tests {
         assert!(store.search_messages("ephemeral", None, 10).await.unwrap().is_empty());
         let (_blobs, touched) = store.reap_expired_messages().await.unwrap();
         assert_eq!(touched, vec![conv.id.clone()]);
+
+        // Reaped disappearing message cannot be resurrected on redelivery (expiry tombstone).
+        let reinserted = store
+            .insert_message(
+                &NewMessage {
+                    id: exp_id.clone(),
+                    conversation_id: conv.id.clone(),
+                    sender_aci: "11111111-1111-1111-1111-111111111111".into(),
+                    sender_name: Some("Alice".into()),
+                    timestamp_ms: 1_700_000_100_000,
+                    received_at_ms: 1_700_000_200_000,
+                    is_outgoing: true,
+                    body: Some("ephemeral secret".into()),
+                    quote_timestamp_ms: None,
+                    quote_author_aci: None,
+                    quote_text: None,
+                    delivery_status: "sent".into(),
+                    edited: false,
+                    deleted: false,
+                    expires_in_seconds: Some(10),
+                    expire_start_ms: None,
+                    message_kind: "standard".into(),
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!reinserted);
+        assert!(store.get_message(&exp_id).await.unwrap().is_none());
+
+        // Duplicate message ID cannot silently overwrite an existing message body.
+        let dup_id = make_message_id(&conv.id, "11111111-1111-1111-1111-111111111111", 1_700_000_300_000);
+        let base_msg = NewMessage {
+            id: dup_id.clone(),
+            conversation_id: conv.id.clone(),
+            sender_aci: "11111111-1111-1111-1111-111111111111".into(),
+            sender_name: Some("Alice".into()),
+            timestamp_ms: 1_700_000_300_000,
+            received_at_ms: 1_700_000_300_000,
+            is_outgoing: false,
+            body: Some("original text".into()),
+            quote_timestamp_ms: None,
+            quote_author_aci: None,
+            quote_text: None,
+            delivery_status: "delivered".into(),
+            edited: false,
+            deleted: false,
+            expires_in_seconds: None,
+            expire_start_ms: None,
+            message_kind: "standard".into(),
+        };
+        assert!(store.insert_message(&base_msg, &[]).await.unwrap());
+        let mut replay = base_msg.clone();
+        replay.body = Some("tampered text".into());
+        assert!(!store.insert_message(&replay, &[]).await.unwrap());
+        assert_eq!(
+            store.get_message(&dup_id).await.unwrap().unwrap().body.as_deref(),
+            Some("original text")
+        );
+
+        // clear_signal_data cleanly wipes indexed messages, tombstones, sessions, and push subscriptions.
+        store
+            .create_session("sess-hash-1", now_ms() + 60_000, None, None)
+            .await
+            .unwrap();
+        store
+            .upsert_push_subscription("https://push.helium.imput.net/sub/1", "key", "auth", "full", None)
+            .await
+            .unwrap();
+        store.clear_signal_data().await.unwrap();
+        assert!(store.list_conversations().await.unwrap().is_empty());
+        assert!(store.search_messages("original", None, 10).await.unwrap().is_empty());
+        assert!(!store.validate_session("sess-hash-1", now_ms() + 60_000).await.unwrap());
+        assert!(store.list_push_subscriptions().await.unwrap().is_empty());
 
         store.close().await;
         assert!(AppStore::open(&db_path, "wrong-key").await.is_err());
