@@ -37,6 +37,7 @@ async fn main() -> Result<()> {
 
     let (config, secrets) = Config::from_env().context("load configuration from environment")?;
     ensure_private_dir(&config.data_dir)?;
+    ensure_private_dir(&config.avatars_dir())?;
 
     let keys = MasterKeys::derive_in_dir(secrets.db_key.as_str(), &config.data_dir)?;
     let app_db = AppStore::open(&config.app_db_path(), keys.app_db_passphrase()).await?;

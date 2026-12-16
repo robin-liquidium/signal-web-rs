@@ -288,8 +288,12 @@
       {:else}
         <div class="empty-chat">
           <div class="empty-inner">
-            <h2>Signal Web</h2>
-            <p>Select a conversation or start a new chat.</p>
+            <svg class="empty-logo" width="56" height="56" viewBox="0 0 100 100" aria-hidden="true">
+              <circle cx="50" cy="50" r="44" fill="var(--accent)" opacity="0.16" />
+              <path d="M30 48c0-11 9-20 20-20s20 9 20 20-9 20-20 20c-3 0-6-.7-9-2l-10 3 3-9c-2.5-3.3-4-7.5-4-12z" fill="var(--accent)" />
+            </svg>
+            <h2>Signal</h2>
+            <p>Select a conversation to start messaging.</p>
           </div>
         </div>
       {/if}

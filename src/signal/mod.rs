@@ -14,6 +14,7 @@ use presage::libsignal_service::attachment_cipher::decrypt_in_place;
 use presage::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::sender::AttachmentSpec;
+use presage::libsignal_service::zkgroup::profiles::ProfileKey;
 use presage::manager::RegistrationData;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
@@ -113,6 +114,10 @@ pub enum EngineCommand {
         identifier: String,
         reply: oneshot::Sender<Result<ConversationRecord>>,
     },
+    FetchAvatar {
+        conversation_id: String,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>>>,
+    },
     Unlink {
         force: bool,
         reply: oneshot::Sender<Result<()>>,
@@ -130,6 +135,9 @@ pub struct SignalEngineHandle {
     join_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     download_sem: Arc<Semaphore>,
     inflight_downloads: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    avatar_sem: Arc<Semaphore>,
+    inflight_avatars: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    avatar_miss_cache: Arc<Mutex<HashMap<String, Instant>>>,
     config: Config,
     keys: MasterKeys,
     app_db: AppStore,
@@ -202,6 +210,9 @@ impl SignalEngineHandle {
             join_handle: Arc::new(Mutex::new(Some(jh))),
             download_sem: Arc::new(Semaphore::new(4)),
             inflight_downloads: Arc::new(Mutex::new(HashMap::new())),
+            avatar_sem: Arc::new(Semaphore::new(2)),
+            inflight_avatars: Arc::new(Mutex::new(HashMap::new())),
+            avatar_miss_cache: Arc::new(Mutex::new(HashMap::new())),
             config,
             keys,
             app_db,
@@ -251,6 +262,7 @@ impl SignalEngineHandle {
     }
 
     pub async fn sync_storage(&self) -> Result<(usize, usize)> {
+        self.avatar_miss_cache.lock().await.clear();
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(EngineCommand::SyncStorage { reply: tx })
@@ -383,12 +395,126 @@ impl SignalEngineHandle {
     }
 
     pub async fn unlink(&self, force: bool) -> Result<()> {
+        self.avatar_miss_cache.lock().await.clear();
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(EngineCommand::Unlink { force, reply: tx })
             .await
             .map_err(|_| anyhow!("signal engine stopped"))?;
         rx.await.map_err(|_| anyhow!("signal engine dropped reply"))?
+    }
+
+    /// Lazily fetch a contact or group profile picture and cache it encrypted on disk.
+    /// Bounded concurrency (2 permits) and in-flight deduplication keep peak memory low.
+    pub async fn get_conversation_avatar(&self, conversation_id: &str) -> Result<Option<Vec<u8>>> {
+        if self.app_db.get_conversation(conversation_id).await?.is_none() {
+            return Ok(None);
+        }
+
+        let cache_key = avatar_cache_key(conversation_id);
+        let cache_path = self.config.avatars_dir().join(format!("{cache_key}.enc"));
+        let aad = format!("avatar:{conversation_id}");
+
+        if let Ok(enc) = tokio::fs::read(&cache_path).await
+            && let Ok(pt) = self.keys.decrypt_blob(aad.as_bytes(), &enc)
+        {
+            return Ok(Some(pt));
+        }
+
+        {
+            let mut misses = self.avatar_miss_cache.lock().await;
+            if let Some(ts) = misses.get(conversation_id) {
+                if ts.elapsed() < Duration::from_secs(15 * 60) {
+                    return Ok(None);
+                }
+                misses.remove(conversation_id);
+            }
+        }
+
+        let waiter: Option<Arc<Notify>> = {
+            let mut map = self.inflight_avatars.lock().await;
+            if let Some(existing) = map.get(conversation_id) {
+                Some(existing.clone())
+            } else {
+                map.insert(conversation_id.to_string(), Arc::new(Notify::new()));
+                None
+            }
+        };
+        if let Some(notify) = waiter {
+            notify.notified().await;
+            if let Ok(enc) = tokio::fs::read(&cache_path).await
+                && let Ok(pt) = self.keys.decrypt_blob(aad.as_bytes(), &enc)
+            {
+                return Ok(Some(pt));
+            }
+            return Ok(None);
+        }
+
+        let result = self
+            .fetch_and_cache_avatar(conversation_id, &cache_path, aad.as_bytes())
+            .await;
+
+        let notify = self.inflight_avatars.lock().await.remove(conversation_id);
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        result
+    }
+
+    async fn fetch_and_cache_avatar(
+        &self,
+        conversation_id: &str,
+        cache_path: &std::path::Path,
+        aad: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let _permit = self
+            .avatar_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("avatar semaphore closed"))?;
+
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCommand::FetchAvatar {
+                conversation_id: conversation_id.to_string(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("signal engine stopped"))?;
+
+        let fetched = tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| anyhow!("avatar fetch timed out"))?
+            .map_err(|_| anyhow!("signal engine dropped avatar reply"))??;
+
+        let Some(bytes) = fetched else {
+            let mut misses = self.avatar_miss_cache.lock().await;
+            if misses.len() >= 2000 {
+                misses.clear();
+            }
+            misses.insert(conversation_id.to_string(), Instant::now());
+            return Ok(None);
+        };
+
+        if bytes.is_empty()
+            || bytes.len() > 10 * 1024 * 1024
+            || crate::api::media_routes::detect_safe_image_mime(&bytes).is_none()
+        {
+            let mut misses = self.avatar_miss_cache.lock().await;
+            if misses.len() >= 2000 {
+                misses.clear();
+            }
+            misses.insert(conversation_id.to_string(), Instant::now());
+            return Ok(None);
+        }
+
+        let enc = self.keys.encrypt_blob(aad, &bytes)?;
+        let path_clone = cache_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || write_private_file_atomic(&path_clone, &enc))
+            .await;
+
+        Ok(Some(bytes))
     }
 
     /// Decoupled CDN attachment downloader: runs off the Signal protocol thread with bounded
@@ -638,6 +764,15 @@ impl EngineCtx {
         }
     }
 
+    fn purge_avatar_blobs(&self) {
+        let dir = self.config.avatars_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     fn remove_blob_files(&self, rel_paths: &[String]) {
         let dir = self.config.attachments_dir();
         for rel in rel_paths {
@@ -868,6 +1003,7 @@ async fn wipe_local_account(ctx: &EngineCtx, store: &mut SqliteStore) -> Result<
     let _ = store.clear_profiles().await;
     ctx.app_db.clear_signal_data().await?;
     ctx.purge_attachment_blobs();
+    ctx.purge_avatar_blobs();
     sweep_stale_transfer_files(&ctx.config.data_dir);
     *ctx.reg_snapshot.write().await = None;
     Ok(())
@@ -1352,6 +1488,18 @@ async fn handle_connected_command(
         EngineCommand::StartChat { identifier, reply } => {
             let res = start_chat_impl(ctx, mgr, &identifier).await;
             let _ = reply.send(res);
+        }
+        EngineCommand::FetchAvatar {
+            conversation_id,
+            reply,
+        } => {
+            // Spawn locally with cloned Manager so avatar CDN fetches never stall messaging.
+            let mut m = mgr.clone();
+            let app_db = ctx.app_db.clone();
+            tokio::task::spawn_local(async move {
+                let res = fetch_avatar_impl(&app_db, &mut m, &conversation_id).await;
+                let _ = reply.send(res);
+            });
         }
         EngineCommand::Unlink { .. } | EngineCommand::Shutdown => {}
     }
@@ -2485,7 +2633,91 @@ fn reply_all_cmd_errors(cmd: EngineCommand, err: impl Fn() -> anyhow::Error) {
         EngineCommand::SendReadReceipt { reply, .. } => { let _ = reply.send(Err(err())); }
         EngineCommand::SendTyping { reply, .. } => { let _ = reply.send(Err(err())); }
         EngineCommand::StartChat { reply, .. } => { let _ = reply.send(Err(err())); }
+        EngineCommand::FetchAvatar { reply, .. } => { let _ = reply.send(Err(err())); }
         EngineCommand::Unlink { reply, .. } => { let _ = reply.send(Err(err())); }
         EngineCommand::Shutdown => {}
     }
+}
+
+fn avatar_cache_key(conversation_id: &str) -> String {
+    let digest = Sha256::digest(conversation_id.as_bytes());
+    hex::encode(digest)
+}
+
+async fn fetch_avatar_impl(
+    app_db: &AppStore,
+    mgr: &mut Manager<SqliteStore, presage::manager::Registered>,
+    conversation_id: &str,
+) -> Result<Option<Vec<u8>>> {
+    if conversation_id == "self" {
+        let reg = mgr.registration_data().clone();
+        let aci = reg.service_ids.aci;
+        return mgr
+            .retrieve_profile_avatar_by_uuid(aci, reg.profile_key())
+            .await
+            .map_err(|e| anyhow!("fetch own avatar failed: {e}"));
+    }
+
+    if let Some(sid_str) = conversation_id.strip_prefix("contact:") {
+        let Some(sid) = ServiceId::parse_from_service_id_string(sid_str) else {
+            return Ok(None);
+        };
+        let uuid = sid.raw_uuid();
+
+        let pk_bytes: Option<[u8; 32]> = if let Ok(Some(pk_b64)) =
+            app_db.get_contact_profile_key(sid_str).await
+        {
+            base64::engine::general_purpose::STANDARD
+                .decode(&pk_b64)
+                .ok()
+                .and_then(|v| v.try_into().ok())
+        } else {
+            None
+        };
+
+        let pk_bytes = match pk_bytes {
+            Some(arr) => Some(arr),
+            None => mgr
+                .store()
+                .contact_by_id(&sid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|c| c.profile_key.try_into().ok()),
+        };
+
+        let Some(arr) = pk_bytes else {
+            return Ok(None);
+        };
+        let profile_key = ProfileKey::create(arr);
+        return mgr
+            .retrieve_profile_avatar_by_uuid(uuid, profile_key)
+            .await
+            .map_err(|e| anyhow!("fetch contact avatar failed: {e}"));
+    }
+
+    if conversation_id.starts_with("group:") {
+        let Some(mk) = app_db.get_group_master_key(conversation_id).await? else {
+            return Ok(None);
+        };
+        let rev = mgr
+            .store()
+            .group(mk)
+            .await
+            .ok()
+            .flatten()
+            .map(|g| g.revision)
+            .unwrap_or(0);
+        let gctx = GroupContextV2 {
+            master_key: Some(mk.to_vec()),
+            revision: Some(rev),
+            ..Default::default()
+        };
+        return mgr
+            .retrieve_group_avatar(gctx)
+            .await
+            .map_err(|e| anyhow!("fetch group avatar failed: {e}"));
+    }
+
+    Ok(None)
 }

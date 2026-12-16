@@ -1,47 +1,53 @@
 :root {
   --bg: #ffffff;
-  --bg-elevated: #f6f7f9;
-  --bg-hover: #eceff4;
-  --bg-active: #e3ebfa;
+  --bg-elevated: #f6f6f7;
+  --bg-hover: #ececef;
+  --bg-active: #e4e6eb;
   --surface: #ffffff;
-  --border: #e5e7eb;
-  --text: #111827;
-  --text-muted: #6b7280;
-  --accent: #3a76f0;
-  --accent-hover: #2c62d6;
-  --bubble-out: #3a76f0;
+  --surface-elevated: #ffffff;
+  --border: #e4e5e9;
+  --text: #1b1b1d;
+  --text-muted: #686b73;
+  --accent: #2c6bed;
+  --accent-hover: #2159d1;
+  --bubble-out: #2c6bed;
   --bubble-out-text: #ffffff;
-  --bubble-in: #eef0f4;
-  --bubble-in-text: #111827;
+  --bubble-in: #e9e9ec;
+  --bubble-in-text: #1b1b1d;
+  --date-pill-bg: #f0f1f4;
   --danger: #dc2626;
   --success: #16a34a;
   --warn: #d97706;
-  --shadow: 0 8px 28px rgba(0, 0, 0, 0.08);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
 }
 
 :root[data-theme='dark'] {
-  --bg: #111318;
-  --bg-elevated: #171a21;
-  --bg-hover: #212530;
-  --bg-active: #203152;
-  --surface: #1b1f27;
-  --border: #282d38;
-  --text: #f3f4f6;
-  --text-muted: #9ca3af;
-  --accent: #4c8bf5;
-  --accent-hover: #649bf7;
+  --bg: #1b1c1f;
+  --bg-elevated: #202124;
+  --bg-hover: #2c2d32;
+  --bg-active: #32343a;
+  --surface: #202124;
+  --surface-elevated: #2b2d32;
+  --border: #2e3036;
+  --text: #e9eaed;
+  --text-muted: #9a9da6;
+  --accent: #2c6bed;
+  --accent-hover: #3b79f5;
   --bubble-out: #2c6bed;
   --bubble-out-text: #ffffff;
-  --bubble-in: #232733;
-  --bubble-in-text: #f3f4f6;
+  --bubble-in: #2b2c31;
+  --bubble-in-text: #e9eaed;
+  --date-pill-bg: #27292e;
   --danger: #ef4444;
   --success: #22c55e;
   --warn: #f59e0b;
-  --shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  --shadow: 0 10px 32px rgba(0, 0, 0, 0.48);
 }
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
 
 html,
@@ -85,13 +91,13 @@ a {
   padding: 0.5rem 0.9rem;
   font-size: 0.9rem;
   font-weight: 500;
-  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  transition: background 0.14s, border-color 0.14s, opacity 0.14s;
 }
 .btn:hover:not(:disabled) {
   background: var(--bg-hover);
 }
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 .btn-primary {
@@ -113,7 +119,33 @@ a {
 .btn-ghost {
   border-color: transparent;
   background: transparent;
-  padding: 0.4rem 0.6rem;
+  padding: 0.4rem 0.55rem;
+}
+
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: background 0.14s, color 0.14s;
+  flex-shrink: 0;
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.icon-btn.active {
+  color: var(--accent);
+}
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .input {
@@ -132,7 +164,7 @@ a {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.55);
+  background: rgba(0, 0, 0, 0.58);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -142,7 +174,7 @@ a {
 .modal-card {
   width: 100%;
   max-width: 440px;
-  background: var(--surface);
+  background: var(--surface-elevated);
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 1.25rem;
@@ -165,7 +197,7 @@ a {
   position: fixed;
   bottom: 1.25rem;
   right: 1.25rem;
-  background: var(--surface);
+  background: var(--surface-elevated);
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   padding: 0.7rem 1rem;
@@ -187,7 +219,7 @@ a {
   align-items: center;
   justify-content: center;
   font-weight: 600;
-  font-size: 0.92rem;
+  font-size: 0.88rem;
   flex-shrink: 0;
   color: #fff;
   user-select: none;

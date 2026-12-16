@@ -1,7 +1,9 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api } from '../api';
+  import { formatDayLabel, sameCalendarDay } from '../format';
   import type { ChatMessage, Conversation } from '../types';
+  import Avatar from './Avatar.svelte';
   import MessageBubble from './MessageBubble.svelte';
 
   interface Props {
@@ -37,12 +39,31 @@
   let editing = $state<ChatMessage | null>(null);
   let dragOver = $state(false);
   let lightbox = $state<{ url: string; alt: string } | null>(null);
+  let openPopover = $state<{ id: string; kind: 'react' | 'more' } | null>(null);
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
+  let textareaEl: HTMLTextAreaElement | undefined = $state();
   let lastConvId = '';
   let lastMsgCount = 0;
   let typingSentAt = 0;
+
+  const GROUP_WINDOW_MS = 3 * 60 * 1000;
+
+  function canGroup(a: ChatMessage | undefined, b: ChatMessage | undefined): boolean {
+    if (!a || !b) return false;
+    if (a.deleted || b.deleted) return false;
+    if (a.is_outgoing !== b.is_outgoing) return false;
+    if (a.sender_aci !== b.sender_aci) return false;
+    if (!sameCalendarDay(a.timestamp_ms, b.timestamp_ms)) return false;
+    return Math.abs(b.timestamp_ms - a.timestamp_ms) <= GROUP_WINDOW_MS;
+  }
+
+  function resizeTextarea() {
+    if (!textareaEl) return;
+    textareaEl.style.height = 'auto';
+    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 140)}px`;
+  }
 
   $effect(() => {
     const convChanged = conversation.id !== lastConvId;
@@ -59,7 +80,9 @@
       replyTo = null;
       editing = null;
       stagedFiles = [];
+      openPopover = null;
       tick().then(() => {
+        resizeTextarea();
         if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
       });
     } else if (addedAtEnd && scrollEl) {
@@ -106,6 +129,7 @@
         stagedFiles = [];
       }
       await tick();
+      resizeTextarea();
       if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to send message', true);
@@ -159,6 +183,15 @@
     }
   }
 
+  async function handleCopy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      onToast('Copied to clipboard');
+    } catch {
+      onToast('Could not copy text', true);
+    }
+  }
+
   async function togglePin() {
     try {
       const next = conversation.pinned_order === null ? 1 : null;
@@ -179,7 +212,21 @@
       onToast(err instanceof Error ? err.message : 'Failed to update chat', true);
     }
   }
+
+  let canSend = $derived(!sending && (Boolean(draft.trim()) || stagedFiles.length > 0));
 </script>
+
+<svelte:window
+  onclick={() => {
+    if (openPopover) openPopover = null;
+  }}
+  onkeydown={(e) => {
+    if (e.key === 'Escape') {
+      if (lightbox) lightbox = null;
+      else if (openPopover) openPopover = null;
+    }
+  }}
+/>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
@@ -194,8 +241,19 @@
 >
   <header class="chat-head">
     <div class="head-left">
-      <button class="btn btn-ghost back-btn" onclick={onBack}>←</button>
-      <div>
+      <button type="button" class="icon-btn back-btn" onclick={onBack} aria-label="Back">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="19" y1="12" x2="5" y2="12" />
+          <polyline points="12 19 5 12 12 5" />
+        </svg>
+      </button>
+      <Avatar
+        conversationId={conversation.id}
+        title={conversation.title}
+        kind={conversation.kind}
+        size={36}
+      />
+      <div class="head-info">
         <div class="title">{conversation.title}</div>
         <div class="sub">
           {#if typingSenders.length > 0}
@@ -205,19 +263,40 @@
           {:else if conversation.phone_number}
             {conversation.phone_number}
           {:else if conversation.kind === 'self'}
-            Personal notes
+            Note to Self
           {:else}
-            Direct chat
+            Signal
           {/if}
         </div>
       </div>
     </div>
     <div class="head-right">
-      <button class="btn btn-ghost" onclick={togglePin} title="Pin / Unpin">
-        {conversation.pinned_order !== null ? '📌' : '📍'}
+      <button
+        type="button"
+        class="icon-btn"
+        class:active={conversation.pinned_order !== null}
+        onclick={togglePin}
+        title={conversation.pinned_order !== null ? 'Unpin chat' : 'Pin chat'}
+        aria-label={conversation.pinned_order !== null ? 'Unpin chat' : 'Pin chat'}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill={conversation.pinned_order !== null ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 17v5" />
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+        </svg>
       </button>
-      <button class="btn btn-ghost" onclick={toggleArchive} title="Archive / Unarchive">
-        {conversation.archived ? '📤' : '📥'}
+      <button
+        type="button"
+        class="icon-btn"
+        class:active={conversation.archived}
+        onclick={toggleArchive}
+        title={conversation.archived ? 'Unarchive chat' : 'Archive chat'}
+        aria-label={conversation.archived ? 'Unarchive chat' : 'Archive chat'}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="21 8 21 21 3 21 3 8" />
+          <rect x="1" y="3" width="22" height="5" rx="1" />
+          <line x1="10" y1="12" x2="14" y2="12" />
+        </svg>
       </button>
     </div>
   </header>
@@ -225,27 +304,46 @@
   <div class="messages" bind:this={scrollEl}>
     {#if hasMore}
       <div class="load-older">
-        <button class="btn" onclick={onLoadOlder} disabled={loadingOlder}>
+        <button type="button" class="load-older-btn" onclick={onLoadOlder} disabled={loadingOlder}>
           {loadingOlder ? 'Loading…' : 'Load older messages'}
         </button>
       </div>
     {/if}
 
-    {#each messages as msg (msg.id)}
+    {#each messages as msg, i (msg.id)}
+      {@const prev = messages[i - 1]}
+      {@const next = messages[i + 1]}
+      {#if !prev || !sameCalendarDay(prev.timestamp_ms, msg.timestamp_ms)}
+        <div class="date-sep">
+          <span>{formatDayLabel(msg.timestamp_ms)}</span>
+        </div>
+      {/if}
       <MessageBubble
         message={msg}
         isGroup={conversation.kind === 'group'}
+        groupedTop={canGroup(prev, msg)}
+        groupedBottom={canGroup(msg, next)}
+        activePopover={openPopover?.id === msg.id ? openPopover.kind : null}
+        onTogglePopover={(kind) => {
+          openPopover = kind ? { id: msg.id, kind } : null;
+        }}
         onReply={(m) => {
           editing = null;
           replyTo = m;
+          textareaEl?.focus();
         }}
         onEdit={(m) => {
           replyTo = null;
           editing = m;
           draft = m.body || '';
+          tick().then(() => {
+            resizeTextarea();
+            textareaEl?.focus();
+          });
         }}
         onDelete={handleDelete}
         onReact={handleReact}
+        onCopy={handleCopy}
         onOpenImage={(url, alt) => (lightbox = { url, alt })}
       />
     {/each}
@@ -254,32 +352,55 @@
   {#if replyTo || editing || stagedFiles.length > 0}
     <div class="composer-banner">
       {#if replyTo}
-        <div class="banner-row">
-          <span>Replying to: <strong>{replyTo.body?.slice(0, 80) || 'Attachment'}</strong></span>
-          <button class="btn btn-ghost" onclick={() => (replyTo = null)}>✕</button>
+        <div class="banner-row accent">
+          <div class="banner-text">
+            <span class="banner-label">Replying to {replyTo.is_outgoing ? 'yourself' : replyTo.sender_name || conversation.title}</span>
+            <span class="banner-preview">{replyTo.body?.slice(0, 100) || 'Attachment'}</span>
+          </div>
+          <button type="button" class="icon-btn" onclick={() => (replyTo = null)} aria-label="Cancel reply">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
       {/if}
       {#if editing}
-        <div class="banner-row">
-          <span>Editing message</span>
+        <div class="banner-row accent">
+          <div class="banner-text">
+            <span class="banner-label">Editing message</span>
+            <span class="banner-preview">{editing.body?.slice(0, 100)}</span>
+          </div>
           <button
-            class="btn btn-ghost"
+            type="button"
+            class="icon-btn"
             onclick={() => {
               editing = null;
               draft = '';
-            }}>✕</button
+              tick().then(resizeTextarea);
+            }}
+            aria-label="Cancel edit"
           >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
       {/if}
       {#if stagedFiles.length > 0}
         <div class="staged-list">
           {#each stagedFiles as f, idx}
             <span class="staged-chip">
-              📎 {f.name}
+              <span class="staged-name">{f.name}</span>
               <button
+                type="button"
                 class="chip-x"
-                onclick={() => (stagedFiles = stagedFiles.filter((_, i) => i !== idx))}>✕</button
+                onclick={() => (stagedFiles = stagedFiles.filter((_, i) => i !== idx))}
+                aria-label="Remove file"
               >
+                ×
+              </button>
             </span>
           {/each}
         </div>
@@ -307,22 +428,45 @@
     />
     <button
       type="button"
-      class="btn btn-ghost"
+      class="icon-btn"
       onclick={() => fileInputEl?.click()}
       title="Attach file"
+      aria-label="Attach file"
     >
-      📎
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+      </svg>
     </button>
-    <textarea
-      class="input composer-input"
-      rows="1"
-      bind:value={draft}
-      onkeydown={onKeydown}
-      onpaste={onPaste}
-      placeholder="Signal message…"
-    ></textarea>
-    <button class="btn btn-primary" type="submit" disabled={sending || (!draft.trim() && stagedFiles.length === 0)}>
-      {editing ? 'Save' : 'Send'}
+    <div class="composer-pill">
+      <textarea
+        bind:this={textareaEl}
+        class="composer-input"
+        rows="1"
+        bind:value={draft}
+        oninput={resizeTextarea}
+        onkeydown={onKeydown}
+        onpaste={onPaste}
+        placeholder="Signal message"
+      ></textarea>
+    </div>
+    <button
+      class="send-btn"
+      class:ready={canSend}
+      type="submit"
+      disabled={!canSend}
+      title={editing ? 'Save edit' : 'Send'}
+      aria-label={editing ? 'Save edit' : 'Send'}
+    >
+      {#if editing}
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="20 6 9 17 4 12" />
+        </svg>
+      {:else}
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="12" y1="19" x2="12" y2="5" />
+          <polyline points="5 12 12 5 19 12" />
+        </svg>
+      {/if}
     </button>
   </form>
 </section>
@@ -352,14 +496,18 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.7rem 1rem;
+    padding: 0.6rem 1rem;
     border-bottom: 1px solid var(--border);
-    background: var(--surface);
+    background: var(--bg-elevated);
+    min-height: 58px;
   }
   .head-left {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
+    gap: 0.7rem;
+    min-width: 0;
+  }
+  .head-info {
     min-width: 0;
   }
   .back-btn {
@@ -367,11 +515,15 @@
   }
   .title {
     font-weight: 600;
-    font-size: 0.98rem;
+    font-size: 0.96rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .sub {
-    font-size: 0.78rem;
+    font-size: 0.76rem;
     color: var(--text-muted);
+    line-height: 1.2;
   }
   .typing {
     color: var(--accent);
@@ -379,25 +531,53 @@
   }
   .head-right {
     display: flex;
-    gap: 0.2rem;
+    align-items: center;
+    gap: 0.15rem;
+    flex-shrink: 0;
   }
   .messages {
     flex: 1;
     overflow-y: auto;
-    padding: 1rem 1.25rem;
+    padding: 0.85rem 1.35rem 1rem;
     display: flex;
     flex-direction: column;
   }
   .load-older {
     display: flex;
     justify-content: center;
-    margin-bottom: 0.9rem;
+    margin-bottom: 0.8rem;
+  }
+  .load-older-btn {
+    border: 1px solid var(--border);
+    background: var(--date-pill-bg);
+    color: var(--text-muted);
+    border-radius: 999px;
+    padding: 0.3rem 0.85rem;
+    font-size: 0.78rem;
+  }
+  .load-older-btn:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--bg-hover);
+  }
+  .date-sep {
+    display: flex;
+    justify-content: center;
+    margin: 0.9rem 0 0.45rem;
+  }
+  .date-sep span {
+    background: var(--date-pill-bg);
+    color: var(--text-muted);
+    font-size: 0.73rem;
+    font-weight: 500;
+    padding: 0.22rem 0.7rem;
+    border-radius: 999px;
+    user-select: none;
   }
   .composer-banner {
     border-top: 1px solid var(--border);
     background: var(--bg-elevated);
-    padding: 0.45rem 0.9rem;
-    font-size: 0.83rem;
+    padding: 0.45rem 1rem;
+    font-size: 0.82rem;
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
@@ -406,6 +586,27 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 0.6rem;
+  }
+  .banner-row.accent {
+    border-left: 3px solid var(--accent);
+    padding-left: 0.6rem;
+  }
+  .banner-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .banner-label {
+    font-weight: 600;
+    font-size: 0.76rem;
+    color: var(--accent);
+  }
+  .banner-preview {
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .staged-list {
     display: flex;
@@ -416,30 +617,87 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-    background: var(--surface);
+    background: var(--surface-elevated);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 0.2rem 0.5rem;
+    border-radius: 999px;
+    padding: 0.2rem 0.6rem;
+    max-width: 240px;
+  }
+  .staged-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.78rem;
   }
   .chip-x {
     border: none;
     background: transparent;
     padding: 0;
     color: var(--text-muted);
+    font-size: 1rem;
+    line-height: 1;
   }
   .composer {
     display: flex;
     align-items: flex-end;
     gap: 0.5rem;
-    padding: 0.65rem 0.9rem;
-    border-top: 1px solid var(--border);
-    background: var(--surface);
+    padding: 0.55rem 0.9rem 0.7rem;
+    background: var(--bg);
+  }
+  .composer-pill {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    padding: 0.38rem 0.9rem;
+    min-height: 40px;
+    transition: border-color 0.14s;
+  }
+  .composer-pill:focus-within {
+    border-color: var(--accent);
   }
   .composer-input {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    outline: none;
     resize: none;
-    min-height: 40px;
-    max-height: 140px;
+    padding: 0;
+    margin: 0;
+    font-size: 0.935rem;
     line-height: 1.4;
+    max-height: 140px;
+  }
+  .composer-input::placeholder {
+    color: var(--text-muted);
+  }
+  .send-btn {
+    width: 38px;
+    height: 38px;
+    border: none;
+    border-radius: 50%;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    flex-shrink: 0;
+    transition: background 0.14s, color 0.14s, transform 0.1s;
+  }
+  .send-btn.ready {
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .send-btn.ready:hover {
+    background: var(--accent-hover);
+  }
+  .send-btn:disabled {
+    cursor: default;
+    opacity: 0.55;
   }
   .lightbox-img {
     max-width: 92vw;
@@ -453,7 +711,7 @@
       display: inline-flex;
     }
     .messages {
-      padding: 0.75rem;
+      padding: 0.7rem 0.75rem;
     }
   }
 </style>

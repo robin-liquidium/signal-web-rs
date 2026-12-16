@@ -105,6 +105,47 @@ pub async fn get_attachment(
     res
 }
 
+/// Serve a contact or group profile picture (lazily fetched from Signal and cached encrypted).
+/// Sniffs safe raster image magic bytes only; returns 404 when no avatar exists.
+pub async fn get_conversation_avatar(
+    State(state): State<Arc<AppState>>,
+    Path(conversation_id): Path<String>,
+) -> Response {
+    match state.engine.get_conversation_avatar(&conversation_id).await {
+        Ok(Some(bytes)) => {
+            let Some(mime) = detect_safe_image_mime(&bytes) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let mut res = (StatusCode::OK, bytes).into_response();
+            let h = res.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            res
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub fn detect_safe_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1A\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
 fn sanitize_content_type(raw: &str) -> (String, bool) {
     // Strip MIME parameters (e.g. `audio/ogg; codecs=opus` -> `audio/ogg`) before allowlisting.
     let base = raw

@@ -211,6 +211,10 @@ impl Config {
     pub fn attachments_dir(&self) -> PathBuf {
         self.data_dir.join("attachments")
     }
+
+    pub fn avatars_dir(&self) -> PathBuf {
+        self.data_dir.join("avatars")
+    }
 }
 
 fn parse_bool_env(name: &str, default: bool) -> Result<bool> {

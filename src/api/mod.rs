@@ -83,6 +83,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/messages/edit", post(chat_routes::edit_message))
         .route("/api/messages/delete", post(chat_routes::delete_message))
         .route("/api/search", get(chat_routes::search_messages))
+        .route(
+            "/api/conversations/{id}/avatar",
+            get(media_routes::get_conversation_avatar),
+        )
         .route("/api/attachments/{id}", get(media_routes::get_attachment))
         .route("/api/ws", get(ws::ws_handler))
         .merge(send_message_route)

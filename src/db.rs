@@ -441,6 +441,16 @@ impl AppStore {
             .filter(|s| !s.is_empty()))
     }
 
+    pub async fn get_contact_profile_key(&self, aci: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT profile_key_b64 FROM contacts WHERE aci = ?1")
+            .bind(aci)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row
+            .and_then(|r| r.get::<Option<String>, _>(0))
+            .filter(|s| !s.is_empty()))
+    }
+
     // --- Conversations ---
 
     /// Upsert conversation metadata while preserving local `archived` / `blocked` when syncing.

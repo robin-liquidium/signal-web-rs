@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../api';
   import type { Conversation, DeviceStatus, SearchHit } from '../types';
+  import Avatar from './Avatar.svelte';
 
   interface Props {
     conversations: Conversation[];
@@ -60,19 +61,6 @@
     }, 220);
   }
 
-  function initials(title: string): string {
-    const parts = title.trim().split(/\s+/);
-    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-    return title.slice(0, 2).toUpperCase() || '?';
-  }
-
-  function colorFor(id: string): string {
-    const palette = ['#3a76f0', '#0ea5e9', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6'];
-    let h = 0;
-    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
-    return palette[Math.abs(h) % palette.length];
-  }
-
   function formatTime(ts: number | null): string {
     if (!ts) return '';
     const d = new Date(ts);
@@ -97,22 +85,38 @@
         class:warn={!wsConnected || status.state === 'reconnecting'}
         title={wsConnected ? status.state : 'WebSocket reconnecting'}
       ></span>
-      <span class="brand-title">Signal</span>
+      <span class="brand-title">Chats</span>
     </div>
     <div class="head-actions">
-      <button class="btn btn-ghost" onclick={onOpenNewChat} title="New chat">✏️</button>
-      <button class="btn btn-ghost" onclick={onOpenSettings} title="Settings">⚙️</button>
+      <button type="button" class="icon-btn" onclick={onOpenNewChat} title="New chat" aria-label="New chat">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+        </svg>
+      </button>
+      <button type="button" class="icon-btn" onclick={onOpenSettings} title="Settings" aria-label="Settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+      </button>
     </div>
   </header>
 
   <div class="search-wrap">
-    <input
-      class="input search-input"
-      type="search"
-      bind:value={query}
-      oninput={onQueryInput}
-      placeholder="Search chats & messages…"
-    />
+    <div class="search-pill">
+      <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8" />
+        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+      <input
+        class="search-input"
+        type="search"
+        bind:value={query}
+        oninput={onQueryInput}
+        placeholder="Search"
+      />
+    </div>
   </div>
 
   <div class="list">
@@ -122,6 +126,7 @@
       </div>
       {#each searchHits as hit (hit.message_id)}
         <button
+          type="button"
           class="hit-row"
           onclick={() => {
             onSelect(hit.conversation_id);
@@ -146,20 +151,29 @@
 
     {#each filtered as conv (conv.id)}
       <button
+        type="button"
         class="conv-row"
         class:active={conv.id === activeId}
+        class:unread={conv.unread_count > 0}
         onclick={() => onSelect(conv.id)}
       >
-        <div class="avatar" style="background: {colorFor(conv.id)}">
-          {conv.kind === 'self' ? '📝' : initials(conv.title)}
-        </div>
+        <Avatar
+          conversationId={conv.id}
+          title={conv.title}
+          kind={conv.kind}
+          size={44}
+        />
         <div class="conv-body">
           <div class="conv-top">
-            <span class="conv-title">
-              {#if conv.pinned_order !== null}📌 {/if}
-              {conv.title}
+            <span class="conv-title">{conv.title}</span>
+            <span class="conv-meta">
+              {#if conv.pinned_order !== null}
+                <svg class="pin-icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-label="Pinned">
+                  <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                </svg>
+              {/if}
+              <span class="time">{formatTime(conv.last_message_ts)}</span>
             </span>
-            <span class="time">{formatTime(conv.last_message_ts)}</span>
           </div>
           <div class="conv-bottom">
             <span class="preview">
@@ -178,7 +192,7 @@
     {/if}
 
     {#if conversations.some((c) => c.archived)}
-      <button class="archived-toggle" onclick={() => (showArchived = !showArchived)}>
+      <button type="button" class="archived-toggle" onclick={() => (showArchived = !showArchived)}>
         {showArchived ? 'Hide archived chats' : 'Show archived chats'}
       </button>
     {/if}
@@ -199,19 +213,19 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.8rem 0.9rem;
-    border-bottom: 1px solid var(--border);
+    padding: 0.65rem 0.9rem;
+    min-height: 58px;
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 0.5rem;
     font-weight: 700;
-    font-size: 1.05rem;
+    font-size: 1.15rem;
   }
   .dot {
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--text-muted);
   }
@@ -223,14 +237,40 @@
   }
   .head-actions {
     display: flex;
-    gap: 0.2rem;
+    align-items: center;
+    gap: 0.15rem;
   }
   .search-wrap {
-    padding: 0.65rem 0.8rem;
+    padding: 0 0.75rem 0.6rem;
+  }
+  .search-pill {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.38rem 0.75rem;
+    transition: border-color 0.14s;
+  }
+  .search-pill:focus-within {
+    border-color: var(--accent);
+  }
+  .search-icon {
+    color: var(--text-muted);
+    flex-shrink: 0;
   }
   .search-input {
-    padding: 0.48rem 0.75rem;
-    font-size: 0.88rem;
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    outline: none;
+    font-size: 0.87rem;
+    padding: 0;
+  }
+  .search-input::placeholder {
+    color: var(--text-muted);
   }
   .list {
     flex: 1;
@@ -251,10 +291,11 @@
     background: transparent;
     display: flex;
     align-items: center;
-    gap: 0.7rem;
-    padding: 0.6rem 0.55rem;
+    gap: 0.75rem;
+    padding: 0.55rem 0.6rem;
     border-radius: 12px;
     text-align: left;
+    transition: background 0.12s;
   }
   .conv-row:hover {
     background: var(--bg-hover);
@@ -265,6 +306,9 @@
   .conv-body {
     flex: 1;
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.14rem;
   }
   .conv-top,
   .conv-bottom,
@@ -272,31 +316,47 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.4rem;
+    gap: 0.45rem;
   }
   .conv-title {
-    font-weight: 600;
-    font-size: 0.92rem;
+    font-weight: 500;
+    font-size: 0.93rem;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .conv-row.unread .conv-title {
+    font-weight: 700;
+  }
+  .conv-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    flex-shrink: 0;
+  }
+  .pin-icon {
+    color: var(--text-muted);
+  }
   .time {
-    font-size: 0.73rem;
+    font-size: 0.72rem;
     color: var(--text-muted);
     flex-shrink: 0;
   }
   .preview {
-    font-size: 0.82rem;
+    font-size: 0.83rem;
     color: var(--text-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .conv-row.unread .preview {
+    color: var(--text);
+    font-weight: 500;
+  }
   .badge {
     background: var(--accent);
     color: #fff;
-    font-size: 0.72rem;
+    font-size: 0.71rem;
     font-weight: 700;
     min-width: 20px;
     height: 20px;
