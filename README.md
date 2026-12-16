@@ -80,8 +80,9 @@ signal-web-rs (Single Rust Binary)
 
 ## Security & Operational Notes
 
-- **Keep `DB_KEY` backed up and stable.** Losing `DB_KEY` permanently locks your local databases and encrypted media cache.
-- **Bind loopback-only (`127.0.0.1:8080`).** Expose externally only over TLS (Cloudflare Tunnel + Access, Caddy, or Tailscale).
+- **Trust boundary:** `signal-web-rs` is your Signal endpoint — it holds your Signal identity keys and decrypts messages on your host. Your browser and whatever TLS terminator sits in front of it (e.g. Cloudflare Tunnel, which terminates TLS at Cloudflare's edge) are part of that trust boundary. For strict end-to-end TLS directly to your host without an edge intermediary, use Tailscale / Caddy instead of Cloudflare Tunnel.
+- **Keep `DB_KEY` backed up and stable.** `DB_KEY` is stretched via Argon2id (with a persisted random salt in `DATA_DIR/.kdf_salt`) and split via HKDF-SHA256 into separate keys for `presage.db`, `app.db`, and `attachments/*.enc`. Losing `DB_KEY` or `.kdf_salt` permanently locks your local databases and media cache.
+- **Bind loopback-only (`127.0.0.1:8080`).** Expose externally only over TLS (Cloudflare Tunnel + Access, Caddy, or Tailscale). Set `TRUST_PROXY_HEADERS=true` when behind Cloudflare Tunnel / a trusted reverse proxy so login rate limiting uses client IPs.
 - **Signal 90-day client expiration:** Signal servers reject outdated client builds roughly every 90 days. Rebuild/pull updated releases regularly as upstream `libsignal` and `presage` advance.
 - **Why not Cloudflare Workers / Containers?** `libsignal` requires native Rust/C crypto and a persistent outbound WebSocket (not supported by Durable Object hibernation), and Signal's Double Ratchet state requires durable atomic local storage that cannot safely roll back on ephemeral container restarts. Self-hosting the tiny Rust binary behind Cloudflare Tunnel + Access gives you Zero Trust edge security with rock-solid stateful cryptography.
 - **Phone-number contact discovery (`cdsi`):** By default, you can start chats with any synced contact, group, Signal username (`name.01`), or ACI UUID. If you need arbitrary phone-number discovery, compile with `--features cdsi` (requires `cmake` + `clang`).

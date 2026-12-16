@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,25 +11,38 @@ use argon2::{
 use axum::http::{HeaderMap, Method, header};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
 use tracing::{info, warn};
+use zeroize::Zeroize;
 
-use crate::config::{AuthMode, Config};
+use crate::config::{AuthMode, Config, StartupSecrets};
 use crate::crypto::{random_token_b64, sha256_hex};
 use crate::db::{AppStore, now_ms};
 
 pub const SESSION_COOKIE_NAME: &str = "signal_web_session";
-const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000; // 30 days rolling (capped at 90d absolute in db.rs)
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
+const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_LOGIN_ATTEMPTS: usize = 10;
+const MAX_RATE_LIMIT_BUCKETS: usize = 10_000;
 const KV_ADMIN_PASSWORD_HASH: &str = "admin_password_hash";
+
+#[derive(Debug, Clone)]
+pub enum RevocationEvent {
+    Session(String),
+    All,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthIdentity {
     pub method: String, // "cloudflare_access" | "password"
     pub subject: String,
     pub email: Option<String>,
+    #[serde(skip_serializing)]
+    pub session_hash: Option<String>,
+    #[serde(skip_serializing)]
+    pub jwt_exp_secs: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +65,6 @@ struct CfAccessClaims {
     iss: String,
     sub: Option<String>,
     email: Option<String>,
-    #[allow(dead_code)]
     exp: usize,
 }
 
@@ -65,35 +77,61 @@ pub struct AuthService {
     mode: AuthMode,
     public_origin: String,
     secure_cookies: bool,
+    trust_proxy_headers: bool,
     cf_team_domain: Option<String>,
     cf_aud: Option<String>,
     cf_allowed_emails: Vec<String>,
     db: AppStore,
     password_hash: RwLock<Option<String>>,
     jwks_cache: RwLock<Option<CachedJwks>>,
+    jwks_refresh_lock: Mutex<Option<Instant>>,
+    argon2_sem: Arc<Semaphore>,
     http: reqwest::Client,
-    login_attempts: RwLock<HashMap<IpAddr, Vec<Instant>>>,
+    login_attempts: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    revocation_tx: broadcast::Sender<RevocationEvent>,
 }
 
 impl AuthService {
-    pub async fn new(config: &Config, db: AppStore) -> Result<Arc<Self>> {
-        let mut resolved_hash = config.admin_password_hash.clone();
+    pub async fn new(config: &Config, secrets: &StartupSecrets, db: AppStore) -> Result<Arc<Self>> {
+        let previous_hash = db.kv_get(KV_ADMIN_PASSWORD_HASH).await?;
+        let mut resolved_hash = secrets.admin_password_hash.clone();
 
         if resolved_hash.is_none()
-            && let Some(plain) = &config.admin_password
+            && let Some(plain) = &secrets.admin_password
         {
-            // Persist hashed password in app.db so restarts work seamlessly even if env changes.
-            let salt = SaltString::generate(&mut OsRng);
-            let hash = Argon2::default()
-                .hash_password(plain.as_str().as_bytes(), &salt)
-                .map_err(|e| anyhow::anyhow!("failed to hash ADMIN_PASSWORD: {e}"))?
-                .to_string();
-            db.kv_set(KV_ADMIN_PASSWORD_HASH, &hash).await?;
-            resolved_hash = Some(hash);
+            // Keep existing hash if it still verifies (avoids invalidating sessions on routine restart).
+            let matches_existing = previous_hash.as_deref().is_some_and(|h| {
+                PasswordHash::new(h)
+                    .ok()
+                    .is_some_and(|parsed| Argon2::default().verify_password(plain.as_str().as_bytes(), &parsed).is_ok())
+            });
+            if matches_existing {
+                resolved_hash = previous_hash.clone();
+            } else {
+                let salt = SaltString::generate(&mut OsRng);
+                let hash = Argon2::default()
+                    .hash_password(plain.as_str().as_bytes(), &salt)
+                    .map_err(|e| anyhow::anyhow!("failed to hash ADMIN_PASSWORD: {e}"))?
+                    .to_string();
+                db.kv_set(KV_ADMIN_PASSWORD_HASH, &hash).await?;
+                if previous_hash.is_some() {
+                    info!("ADMIN_PASSWORD changed; revoking existing browser sessions");
+                    let _ = db.delete_all_sessions().await;
+                }
+                resolved_hash = Some(hash);
+            }
+        } else if let Some(explicit_hash) = &resolved_hash
+            && previous_hash.as_deref() != Some(explicit_hash.as_str())
+        {
+            db.kv_set(KV_ADMIN_PASSWORD_HASH, explicit_hash).await?;
+            if previous_hash.is_some() {
+                info!("ADMIN_PASSWORD_HASH changed; revoking existing browser sessions");
+                let _ = db.delete_all_sessions().await;
+            }
         }
 
         if resolved_hash.is_none() {
-            resolved_hash = db.kv_get(KV_ADMIN_PASSWORD_HASH).await?;
+            resolved_hash = previous_hash;
         }
 
         if config.auth_mode.allows_password() && resolved_hash.is_none() {
@@ -106,19 +144,24 @@ impl AuthService {
             .timeout(Duration::from_secs(10))
             .build()
             .context("build auth HTTP client")?;
+        let (revocation_tx, _) = broadcast::channel(64);
 
         Ok(Arc::new(Self {
             mode: config.auth_mode,
             public_origin: config.public_origin.clone(),
             secure_cookies: config.secure_cookies,
+            trust_proxy_headers: config.trust_proxy_headers,
             cf_team_domain: config.cf_access_team_domain.clone(),
             cf_aud: config.cf_access_aud.clone(),
             cf_allowed_emails: config.cf_access_allowed_emails.clone(),
             db,
             password_hash: RwLock::new(resolved_hash),
             jwks_cache: RwLock::new(None),
+            jwks_refresh_lock: Mutex::new(None),
+            argon2_sem: Arc::new(Semaphore::new(4)),
             http,
-            login_attempts: RwLock::new(HashMap::new()),
+            login_attempts: Mutex::new(HashMap::new()),
+            revocation_tx,
         }))
     }
 
@@ -126,6 +169,31 @@ impl AuthService {
         self.mode
     }
 
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<RevocationEvent> {
+        self.revocation_tx.subscribe()
+    }
+
+    pub fn extract_client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let raw = if self.trust_proxy_headers {
+            headers
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+                .or_else(|| {
+                    headers
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+                })
+                .unwrap_or(peer)
+        } else {
+            peer
+        };
+        normalize_rate_limit_ip(raw)
+    }
+
+    /// Strict fail-closed Origin/CSRF check for mutating HTTP requests and WebSocket upgrades.
     pub fn verify_origin(&self, method: &Method, headers: &HeaderMap, is_ws: bool) -> bool {
         if !is_ws && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
             return true;
@@ -142,8 +210,8 @@ impl AuthService {
                 .ascii_serialization()
                 .eq_ignore_ascii_case(&self.public_origin);
         }
-        // Reject cross-site WebSocket upgrades with no Origin header.
-        !is_ws
+        // Fail closed when Origin/Referer are both absent (prevents form/fetch CSRF without Origin).
+        false
     }
 
     pub async fn authenticate(&self, headers: &HeaderMap) -> Option<AuthIdentity> {
@@ -171,6 +239,8 @@ impl AuthService {
                     method: "password".to_string(),
                     subject: "owner".to_string(),
                     email: None,
+                    session_hash: Some(hash),
+                    jwt_exp_secs: None,
                 });
             }
         }
@@ -178,32 +248,73 @@ impl AuthService {
         None
     }
 
+    pub async fn is_identity_still_valid(&self, id: &AuthIdentity) -> bool {
+        if let Some(exp) = id.jwt_exp_secs {
+            let now_secs = now_ms() / 1000;
+            if now_secs >= exp {
+                return false;
+            }
+        }
+        if let Some(hash) = &id.session_hash {
+            return matches!(
+                self.db
+                    .validate_session(hash, now_ms() + SESSION_TTL_MS)
+                    .await,
+                Ok(true)
+            );
+        }
+        true
+    }
+
     pub async fn login_password(
         &self,
         ip: IpAddr,
-        password: &str,
+        mut password: String,
         user_agent: Option<&str>,
     ) -> Result<Option<String>> {
         if !self.mode.allows_password() {
+            password.zeroize();
             bail!("password login is disabled (AUTH_MODE=cloudflare)");
         }
-        if !self.check_rate_limit(ip).await {
+
+        // Atomically reserve a rate-limit slot BEFORE running Argon2id (prevents TOCTOU burst bypass).
+        if !self.reserve_login_slot(ip).await {
+            password.zeroize();
             bail!("too many login attempts; try again in 15 minutes");
         }
 
-        let hash_guard = self.password_hash.read().await;
-        let Some(stored_hash) = hash_guard.as_deref() else {
-            bail!("no admin password configured");
+        let stored_hash = {
+            let guard = self.password_hash.read().await;
+            match guard.as_deref() {
+                Some(h) => h.to_string(),
+                None => {
+                    password.zeroize();
+                    bail!("no admin password configured");
+                }
+            }
         };
-        let parsed = PasswordHash::new(stored_hash)
-            .map_err(|e| anyhow::anyhow!("corrupted password hash: {e}"))?;
-        let ok = Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok();
-        drop(hash_guard);
 
-        if !ok {
-            self.record_failed_attempt(ip).await;
+        let _permit = self
+            .argon2_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("auth semaphore closed"))?;
+
+        // Offload CPU/RAM-heavy Argon2id verification to blocking thread pool.
+        let verified = tokio::task::spawn_blocking(move || {
+            let parsed = PasswordHash::new(&stored_hash)
+                .map_err(|e| anyhow::anyhow!("corrupted password hash: {e}"))?;
+            let ok = Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok();
+            password.zeroize();
+            Ok::<bool, anyhow::Error>(ok)
+        })
+        .await
+        .context("argon2 blocking task panicked")??;
+
+        if !verified {
             return Ok(None);
         }
 
@@ -221,12 +332,15 @@ impl AuthService {
         if let Some(token) = extract_cookie(headers, SESSION_COOKIE_NAME) {
             let hash = sha256_hex(token.as_bytes());
             self.db.delete_session(&hash).await?;
+            let _ = self.revocation_tx.send(RevocationEvent::Session(hash));
         }
         Ok(())
     }
 
     pub async fn logout_all(&self) -> Result<()> {
-        self.db.delete_all_sessions().await
+        self.db.delete_all_sessions().await?;
+        let _ = self.revocation_tx.send(RevocationEvent::All);
+        Ok(())
     }
 
     pub fn build_session_cookie(&self, token: &str) -> String {
@@ -242,24 +356,29 @@ impl AuthService {
         format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
     }
 
-    async fn check_rate_limit(&self, ip: IpAddr) -> bool {
-        let mut map = self.login_attempts.write().await;
+    async fn reserve_login_slot(&self, ip: IpAddr) -> bool {
+        let mut map = self.login_attempts.lock().await;
         let now = Instant::now();
+        if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            map.retain(|_, v| {
+                v.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+                !v.is_empty()
+            });
+            if map.len() >= MAX_RATE_LIMIT_BUCKETS && !map.contains_key(&ip) {
+                return false;
+            }
+        }
         let entry = map.entry(ip).or_default();
         entry.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
-        entry.len() < MAX_LOGIN_ATTEMPTS
-    }
-
-    async fn record_failed_attempt(&self, ip: IpAddr) {
-        let mut map = self.login_attempts.write().await;
-        let now = Instant::now();
-        let entry = map.entry(ip).or_default();
-        entry.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+        if entry.len() >= MAX_LOGIN_ATTEMPTS {
+            return false;
+        }
         entry.push(now);
+        true
     }
 
     async fn clear_rate_limit(&self, ip: IpAddr) {
-        let mut map = self.login_attempts.write().await;
+        let mut map = self.login_attempts.lock().await;
         map.remove(&ip);
     }
 
@@ -274,15 +393,15 @@ impl AuthService {
             .context("CF_ACCESS_AUD not configured")?;
 
         let header = decode_header(token).context("decode CF Access JWT header")?;
+        if header.alg != Algorithm::RS256 {
+            bail!("unsupported CF Access JWT algorithm");
+        }
         let kid = header.kid.context("CF Access JWT missing kid")?;
 
-        let jwk = match self.get_jwk(&kid, team_domain, false).await? {
-            Some(k) => k,
-            None => self
-                .get_jwk(&kid, team_domain, true)
-                .await?
-                .context("CF Access signing key not found in JWKS")?,
-        };
+        let jwk = self
+            .get_jwk(&kid, team_domain)
+            .await?
+            .context("CF Access signing key not found in JWKS")?;
 
         if jwk.kty != "RSA" {
             bail!("unsupported CF Access JWK key type: {}", jwk.kty);
@@ -296,6 +415,7 @@ impl AuthService {
         validation.set_audience(&[expected_aud]);
         validation.set_issuer(&[team_domain]);
         validation.validate_exp = true;
+        validation.validate_nbf = true;
 
         let data = decode::<CfAccessClaims>(token, &decoding_key, &validation)
             .context("verify CF Access JWT signature/claims")?;
@@ -312,7 +432,7 @@ impl AuthService {
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
             if !self.cf_allowed_emails.iter().any(|allowed| allowed == &email) {
-                bail!("email '{email}' not in CF_ACCESS_ALLOWED_EMAILS");
+                bail!("Cloudflare Access email not in allowlist");
             }
         }
 
@@ -324,11 +444,15 @@ impl AuthService {
                 .or_else(|| data.claims.email.clone())
                 .unwrap_or_else(|| "cf-user".to_string()),
             email: data.claims.email,
+            session_hash: None,
+            jwt_exp_secs: Some(data.claims.exp as i64),
         })
     }
 
-    async fn get_jwk(&self, kid: &str, team_domain: &str, force_refresh: bool) -> Result<Option<JwkKey>> {
-        if !force_refresh {
+    /// Single-flight, cooldown-protected JWKS lookup (eliminates unauthenticated double-fetch DoS).
+    async fn get_jwk(&self, kid: &str, team_domain: &str) -> Result<Option<JwkKey>> {
+        // Fast path: check fresh cache.
+        {
             let guard = self.jwks_cache.read().await;
             if let Some(cache) = guard.as_ref()
                 && cache.fetched_at.elapsed() < JWKS_CACHE_TTL
@@ -338,8 +462,29 @@ impl AuthService {
             }
         }
 
+        // Single-flight refresh with cooldown so random unknown `kid`s cannot flood Cloudflare.
+        let mut last_refresh = self.jwks_refresh_lock.lock().await;
+        // Re-check cache after acquiring refresh lock (coalesces concurrent misses).
+        {
+            let guard = self.jwks_cache.read().await;
+            if let Some(cache) = guard.as_ref()
+                && cache.fetched_at.elapsed() < JWKS_CACHE_TTL
+                && let Some(key) = cache.keys.get(kid)
+            {
+                return Ok(Some(key.clone()));
+            }
+        }
+
+        if let Some(prev) = *last_refresh
+            && prev.elapsed() < JWKS_REFRESH_COOLDOWN
+        {
+            return Ok(None);
+        }
+
         let certs_url = format!("{team_domain}/cdn-cgi/access/certs");
         info!(url = %certs_url, "fetching Cloudflare Access JWKS");
+        *last_refresh = Some(Instant::now());
+
         let doc: JwksDocument = self
             .http
             .get(&certs_url)
@@ -363,6 +508,17 @@ impl AuthService {
             fetched_at: Instant::now(),
         });
         Ok(found)
+    }
+}
+
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            // Bucket IPv6 addresses by /64 prefix to prevent trivial rotation bypass.
+            let segs = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0))
+        }
     }
 }
 
@@ -404,37 +560,47 @@ mod tests {
     use presage::libsignal_service::configuration::SignalServers;
     use std::net::Ipv4Addr;
 
-    fn test_config(data_dir: std::path::PathBuf) -> Config {
-        Config {
-            db_key: SecretString::new("test-db-key-with-sufficient-length".into()),
-            data_dir,
-            bind_addr: "127.0.0.1:8080".parse().unwrap(),
-            public_url: url::Url::parse("https://signal.example.com").unwrap(),
-            public_origin: "https://signal.example.com".into(),
-            device_name: "test-device".into(),
-            auth_mode: AuthMode::Password,
-            admin_password: Some(SecretString::new("s3cr3t-passphrase!".into())),
-            admin_password_hash: None,
-            cf_access_team_domain: None,
-            cf_access_aud: None,
-            cf_access_allowed_emails: vec![],
-            secure_cookies: true,
-            signal_servers: SignalServers::Staging,
-        }
+    fn test_config_and_secrets(data_dir: std::path::PathBuf) -> (Config, StartupSecrets) {
+        (
+            Config {
+                data_dir,
+                bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                public_url: url::Url::parse("https://signal.example.com").unwrap(),
+                public_origin: "https://signal.example.com".into(),
+                device_name: "test-device".into(),
+                auth_mode: AuthMode::Password,
+                cf_access_team_domain: None,
+                cf_access_aud: None,
+                cf_access_allowed_emails: vec![],
+                secure_cookies: true,
+                trust_proxy_headers: false,
+                signal_servers: SignalServers::Staging,
+            },
+            StartupSecrets {
+                db_key: SecretString::new("test-db-key-with-sufficient-length".into()),
+                admin_password: Some(SecretString::new("s3cr3t-passphrase!".into())),
+                admin_password_hash: None,
+            },
+        )
     }
 
     #[tokio::test]
-    async fn password_login_cookie_and_origin_checks() {
+    async fn password_login_cookie_revocation_and_fail_closed_origin() {
         let dir = tempfile::tempdir().unwrap();
         let db = AppStore::open(&dir.path().join("app.db"), "test-pass").await.unwrap();
-        let cfg = test_config(dir.path().to_path_buf());
-        let auth = AuthService::new(&cfg, db).await.unwrap();
+        let (cfg, secrets) = test_config_and_secrets(dir.path().to_path_buf());
+        let auth = AuthService::new(&cfg, &secrets, db).await.unwrap();
 
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        assert!(auth.login_password(ip, "wrong-password", None).await.unwrap().is_none());
+        assert!(
+            auth.login_password(ip, "wrong-password".into(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let token = auth
-            .login_password(ip, "s3cr3t-passphrase!", Some("test-agent"))
+            .login_password(ip, "s3cr3t-passphrase!".into(), Some("test-agent"))
             .await
             .unwrap()
             .expect("login succeeds");
@@ -446,12 +612,11 @@ mod tests {
         );
         let id = auth.authenticate(&headers).await.expect("cookie valid");
         assert_eq!(id.method, "password");
+        assert!(auth.is_identity_still_valid(&id).await);
 
-        // Origin validation
-        let mut bad_origin = HeaderMap::new();
-        bad_origin.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-        assert!(!auth.verify_origin(&Method::POST, &bad_origin, false));
-        assert!(!auth.verify_origin(&Method::GET, &bad_origin, true));
+        // Fail-closed when Origin & Referer are missing
+        assert!(!auth.verify_origin(&Method::POST, &HeaderMap::new(), false));
+        assert!(!auth.verify_origin(&Method::GET, &HeaderMap::new(), true));
 
         let mut good_origin = HeaderMap::new();
         good_origin.insert(header::ORIGIN, "https://signal.example.com".parse().unwrap());
@@ -459,6 +624,7 @@ mod tests {
         assert!(auth.verify_origin(&Method::GET, &good_origin, true));
 
         auth.logout(&headers).await.unwrap();
+        assert!(!auth.is_identity_still_valid(&id).await);
         assert!(auth.authenticate(&headers).await.is_none());
     }
 }

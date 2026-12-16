@@ -11,7 +11,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./data:/data
+      - signal_data:/data
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -20,7 +20,10 @@ services:
     tmpfs:
       - /tmp:size=64m
     healthcheck:
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      test: ["CMD", "/usr/local/bin/signal-web-rs", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+volumes:
+  signal_data:

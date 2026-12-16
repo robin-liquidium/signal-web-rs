@@ -103,7 +103,12 @@
       case 'message_new':
       case 'message_updated':
         upsertMsg(ev.message);
-        if (ev.type === 'message_new' && ev.message.conversation_id === activeId && !ev.message.is_outgoing) {
+        if (
+          ev.type === 'message_new' &&
+          ev.message.conversation_id === activeId &&
+          !ev.message.is_outgoing &&
+          document.visibilityState === 'visible'
+        ) {
           api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
         }
         break;

@@ -51,29 +51,35 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
+/// Startup-only secrets dropped right after key derivation and password hash persistence.
+pub struct StartupSecrets {
+    pub db_key: SecretString,
+    pub admin_password: Option<SecretString>,
+    pub admin_password_hash: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub db_key: SecretString,
     pub data_dir: PathBuf,
     pub bind_addr: SocketAddr,
     pub public_url: Url,
     pub public_origin: String,
     pub device_name: String,
     pub auth_mode: AuthMode,
-    pub admin_password: Option<SecretString>,
-    pub admin_password_hash: Option<String>,
     pub cf_access_team_domain: Option<String>,
     pub cf_access_aud: Option<String>,
     pub cf_access_allowed_emails: Vec<String>,
     pub secure_cookies: bool,
+    pub trust_proxy_headers: bool,
     pub signal_servers: SignalServers,
 }
 
 impl Config {
-    pub fn from_env() -> Result<Self> {
-        let db_key_raw = std::env::var("DB_KEY")
+    pub fn from_env() -> Result<(Self, StartupSecrets)> {
+        let mut db_key_raw = std::env::var("DB_KEY")
             .context("DB_KEY environment variable is required (generate with: openssl rand -base64 32)")?;
         let db_key_trimmed = db_key_raw.trim().to_string();
+        db_key_raw.zeroize();
         if db_key_trimmed.len() < 16 {
             bail!("DB_KEY must be at least 16 characters (recommended: openssl rand -base64 32)");
         }
@@ -112,7 +118,11 @@ impl Config {
 
         let admin_password = std::env::var("ADMIN_PASSWORD")
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|mut s| {
+                let t = s.trim().to_string();
+                s.zeroize();
+                t
+            })
             .filter(|s| !s.is_empty())
             .map(SecretString::new);
         let admin_password_hash = std::env::var("ADMIN_PASSWORD_HASH")
@@ -124,6 +134,14 @@ impl Config {
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+        if let Some(domain) = &cf_access_team_domain {
+            let parsed = Url::parse(domain)
+                .with_context(|| format!("invalid CF_ACCESS_TEAM_DOMAIN '{domain}'"))?;
+            if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                bail!("CF_ACCESS_TEAM_DOMAIN must use https:// (got '{domain}')");
+            }
+        }
+
         let cf_access_aud = std::env::var("CF_ACCESS_AUD")
             .ok()
             .map(|s| s.trim().to_string())
@@ -144,19 +162,10 @@ impl Config {
             );
         }
 
-        let default_secure = public_url.scheme() == "https"
-            || matches!(
-                public_url.host_str(),
-                Some("localhost" | "127.0.0.1" | "::1")
-            );
-        let secure_cookies = match std::env::var("SECURE_COOKIES") {
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => true,
-                "0" | "false" | "no" => false,
-                other => bail!("invalid SECURE_COOKIES '{other}'"),
-            },
-            Err(_) => default_secure,
-        };
+        // Only default Secure cookies on true HTTPS (Safari rejects Secure cookies over http://127.0.0.1).
+        let default_secure = public_url.scheme() == "https";
+        let secure_cookies = parse_bool_env("SECURE_COOKIES", default_secure)?;
+        let trust_proxy_headers = parse_bool_env("TRUST_PROXY_HEADERS", false)?;
 
         let signal_servers = match std::env::var("SIGNAL_SERVERS")
             .unwrap_or_else(|_| "production".to_string())
@@ -169,22 +178,26 @@ impl Config {
             other => bail!("invalid SIGNAL_SERVERS '{other}': expected production or staging"),
         };
 
-        Ok(Self {
-            db_key: SecretString::new(db_key_trimmed),
+        let config = Self {
             data_dir,
             bind_addr,
             public_url,
             public_origin,
             device_name,
             auth_mode,
-            admin_password,
-            admin_password_hash,
             cf_access_team_domain,
             cf_access_aud,
             cf_access_allowed_emails,
             secure_cookies,
+            trust_proxy_headers,
             signal_servers,
-        })
+        };
+        let secrets = StartupSecrets {
+            db_key: SecretString::new(db_key_trimmed),
+            admin_password,
+            admin_password_hash,
+        };
+        Ok((config, secrets))
     }
 
     pub fn presage_db_path(&self) -> PathBuf {
@@ -197,5 +210,16 @@ impl Config {
 
     pub fn attachments_dir(&self) -> PathBuf {
         self.data_dir.join("attachments")
+    }
+}
+
+fn parse_bool_env(name: &str, default: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "0" | "false" | "no" => Ok(false),
+            other => bail!("invalid {name} '{other}'"),
+        },
+        Err(_) => Ok(default),
     }
 }

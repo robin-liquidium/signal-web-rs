@@ -29,6 +29,7 @@
     onConversationChanged,
   }: Props = $props();
 
+  let draftsByConv = $state<Record<string, string>>({});
   let draft = $state('');
   let sending = $state(false);
   let stagedFiles = $state<File[]>([]);
@@ -46,10 +47,15 @@
   $effect(() => {
     const convChanged = conversation.id !== lastConvId;
     const addedAtEnd = messages.length > lastMsgCount;
+    const prevId = lastConvId;
     lastConvId = conversation.id;
     lastMsgCount = messages.length;
 
     if (convChanged) {
+      if (prevId) {
+        draftsByConv = { ...draftsByConv, [prevId]: draft };
+      }
+      draft = draftsByConv[conversation.id] ?? '';
       replyTo = null;
       editing = null;
       stagedFiles = [];
@@ -69,18 +75,20 @@
 
   async function submit() {
     if (sending) return;
+    const targetConvId = conversation.id;
     const text = draft.trim();
     if (!text && stagedFiles.length === 0) return;
 
     sending = true;
     try {
       if (editing) {
-        const res = await api.editMessage(conversation.id, editing.timestamp_ms, text);
+        const res = await api.editMessage(targetConvId, editing.timestamp_ms, text);
         onMessageSent(res.message);
         editing = null;
-        draft = '';
+        if (conversation.id === targetConvId) draft = '';
+        draftsByConv = { ...draftsByConv, [targetConvId]: '' };
       } else {
-        const res = await api.sendMessage(conversation.id, {
+        const res = await api.sendMessage(targetConvId, {
           body: text || undefined,
           quote: replyTo
             ? {
@@ -92,7 +100,8 @@
           files: stagedFiles,
         });
         onMessageSent(res.message);
-        draft = '';
+        if (conversation.id === targetConvId) draft = '';
+        draftsByConv = { ...draftsByConv, [targetConvId]: '' };
         replyTo = null;
         stagedFiles = [];
       }
@@ -198,7 +207,7 @@
           {:else if conversation.kind === 'self'}
             Personal notes
           {:else}
-            End-to-end encrypted
+            Direct chat
           {/if}
         </div>
       </div>

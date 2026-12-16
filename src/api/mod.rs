@@ -16,6 +16,7 @@ use axum::{
 };
 use rust_embed::Embed;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::AuthService;
@@ -34,14 +35,27 @@ pub struct AppState {
     pub db: AppStore,
     pub auth: Arc<AuthService>,
     pub engine: SignalEngineHandle,
+    pub ws_sem: Arc<Semaphore>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let login_route = Router::new()
+        .route("/api/auth/login", post(auth_routes::login))
+        .layer(DefaultBodyLimit::max(16 * 1024)); // 16 KiB max login body
+
     let public_api = Router::new()
         .route("/api/health", get(auth_routes::health))
         .route("/api/auth/status", get(auth_routes::status))
-        .route("/api/auth/login", post(auth_routes::login))
-        .route("/api/auth/logout", post(auth_routes::logout));
+        .route("/api/auth/logout", post(auth_routes::logout))
+        .merge(login_route);
+
+    // 60 MiB upload limit scoped strictly to the multipart message send endpoint.
+    let send_message_route = Router::new()
+        .route(
+            "/api/conversations/{id}/messages",
+            get(chat_routes::list_messages).post(chat_routes::send_message),
+        )
+        .layer(DefaultBodyLimit::max(60 * 1024 * 1024));
 
     let protected_api = Router::new()
         .route("/api/auth/logout-all", post(auth_routes::logout_all))
@@ -60,10 +74,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/conversations/{id}",
             patch(chat_routes::update_conversation),
         )
-        .route(
-            "/api/conversations/{id}/messages",
-            get(chat_routes::list_messages).post(chat_routes::send_message),
-        )
         .route("/api/conversations/{id}/read", post(chat_routes::mark_read))
         .route(
             "/api/conversations/{id}/typing",
@@ -75,6 +85,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(chat_routes::search_messages))
         .route("/api/attachments/{id}", get(media_routes::get_attachment))
         .route("/api/ws", get(ws::ws_handler))
+        .merge(send_message_route)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth_middleware,
@@ -84,7 +95,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(public_api)
         .merge(protected_api)
         .fallback(serve_spa)
-        .layer(DefaultBodyLimit::max(60 * 1024 * 1024)) // 60 MB max multipart upload
+        .layer(DefaultBodyLimit::max(1024 * 1024)) // 1 MiB default everywhere else
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_middleware,
@@ -98,11 +109,12 @@ async fn require_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let is_ws = req
-        .headers()
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let is_ws = req.uri().path() == "/api/ws"
+        || req
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
     if !state.auth.verify_origin(req.method(), req.headers(), is_ws) {
         return (
@@ -129,6 +141,7 @@ async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers.insert(
@@ -141,11 +154,18 @@ async fn security_headers_middleware(
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(self), geolocation=()"),
+    );
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; object-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
+    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     if state.config.public_url.scheme() == "https" {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
@@ -161,16 +181,19 @@ async fn serve_spa(uri: Uri) -> Response {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
     }
 
-    let asset_path = if path.is_empty() { "index.html" } else { path };
-    let file = WebAssets::get(asset_path).or_else(|| WebAssets::get("index.html"));
+    let requested = if path.is_empty() { "index.html" } else { path };
+    let (served_path, file) = match WebAssets::get(requested) {
+        Some(f) => (requested, Some(f)),
+        None => ("index.html", WebAssets::get("index.html")),
+    };
 
     match file {
         Some(content) => {
-            let mime = mime_guess::from_path(asset_path)
+            let mime = mime_guess::from_path(served_path)
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string();
-            let cache = if asset_path.starts_with("assets/") {
+            let cache = if served_path.starts_with("assets/") {
                 "public, max-age=31536000, immutable"
             } else {
                 "no-cache"
@@ -193,14 +216,22 @@ async fn serve_spa(uri: Uri) -> Response {
     }
 }
 
-pub fn api_error(status: StatusCode, err: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
-    (status, Json(json!({ "error": err.to_string() })))
+pub fn api_error(
+    status: StatusCode,
+    err: impl std::fmt::Display,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if status.is_server_error() {
+        tracing::error!(status = %status, error = %err, "internal API error");
+        (status, Json(json!({ "error": "internal server error" })))
+    } else {
+        (status, Json(json!({ "error": err.to_string() })))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthMode, SecretString};
+    use crate::config::{AuthMode, SecretString, StartupSecrets};
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use http_body_util::BodyExt;
@@ -212,26 +243,29 @@ mod tests {
     async fn build_test_app() -> (Router, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
-            db_key: SecretString::new("integration-test-master-key-123456".into()),
             data_dir: dir.path().to_path_buf(),
             bind_addr: "127.0.0.1:8080".parse().unwrap(),
             public_url: url::Url::parse("http://localhost:8080").unwrap(),
             public_origin: "http://localhost:8080".into(),
             device_name: "test-web".into(),
             auth_mode: AuthMode::Password,
-            admin_password: Some(SecretString::new("super-pass-123".into())),
-            admin_password_hash: None,
             cf_access_team_domain: None,
             cf_access_aud: None,
             cf_access_allowed_emails: vec![],
-            secure_cookies: true,
+            secure_cookies: false,
+            trust_proxy_headers: false,
             signal_servers: SignalServers::Staging,
         };
-        let keys = MasterKeys::derive(config.db_key.as_str());
+        let secrets = StartupSecrets {
+            db_key: SecretString::new("integration-test-master-key-123456".into()),
+            admin_password: Some(SecretString::new("super-pass-123".into())),
+            admin_password_hash: None,
+        };
+        let keys = MasterKeys::derive_in_dir(secrets.db_key.as_str(), &config.data_dir).unwrap();
         let db = AppStore::open(&config.app_db_path(), keys.app_db_passphrase())
             .await
             .unwrap();
-        let auth = AuthService::new(&config, db.clone()).await.unwrap();
+        let auth = AuthService::new(&config, &secrets, db.clone()).await.unwrap();
         let (events_tx, _) = broadcast::channel(32);
         let engine =
             SignalEngineHandle::spawn(config.clone(), keys.clone(), db.clone(), events_tx).unwrap();
@@ -241,6 +275,7 @@ mod tests {
             db,
             auth,
             engine,
+            ws_sem: Arc::new(Semaphore::new(32)),
         });
         (build_router(state), dir)
     }
@@ -249,7 +284,6 @@ mod tests {
     async fn api_auth_security_headers_and_spa_serving() {
         let (app, _dir) = build_test_app().await;
 
-        // 1. Health endpoint + security headers
         let res = app
             .clone()
             .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
@@ -261,9 +295,9 @@ mod tests {
             "nosniff"
         );
         assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
-        assert!(res.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
 
-        // 2. Protected route rejects unauthenticated request
+        // Protected route rejects unauthenticated request
         let res = app
             .clone()
             .oneshot(
@@ -276,12 +310,11 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // 3. Cross-origin login rejected with 403
+        // Missing Origin on login fails closed with 403
         let mut req = Request::builder()
             .method("POST")
             .uri("/api/auth/login")
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ORIGIN, "https://evil.example")
             .body(Body::from(r#"{"password":"super-pass-123"}"#))
             .unwrap();
         req.extensions_mut()
@@ -289,7 +322,7 @@ mod tests {
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // 4. Valid login issues HttpOnly session cookie and unlocks protected endpoints
+        // Valid login issues HttpOnly session cookie
         let mut req = Request::builder()
             .method("POST")
             .uri("/api/auth/login")
@@ -323,14 +356,14 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // 5. Embedded Svelte 5 SPA serves index.html
+        // SPA fallback on unknown client route serves index.html with text/html MIME
         let res = app
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(Request::builder().uri("/chat/123.foo").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "text/html");
         let body = res.into_body().collect().await.unwrap().to_bytes();
-        let html = String::from_utf8_lossy(&body);
-        assert!(html.contains("<div id=\"app\"></div>"));
+        assert!(String::from_utf8_lossy(&body).contains("<div id=\"app\"></div>"));
     }
 }

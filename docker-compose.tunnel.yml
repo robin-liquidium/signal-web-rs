@@ -3,7 +3,7 @@
 #   CLOUDFLARED_TUNNEL_TOKEN=... docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d
 services:
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.2.0
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
@@ -14,3 +14,4 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    read_only: true

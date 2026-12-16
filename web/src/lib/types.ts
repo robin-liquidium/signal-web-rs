@@ -113,13 +113,18 @@ export interface ChatMessage {
   attachments: Attachment[];
 }
 
+export interface SearchSegment {
+  text: string;
+  matched: boolean;
+}
+
 export interface SearchHit {
   message_id: string;
   conversation_id: string;
   conversation_title: string;
   sender_name: string | null;
   timestamp_ms: number;
-  snippet: string;
+  segments: SearchSegment[];
 }
 
 export type ServerEvent =

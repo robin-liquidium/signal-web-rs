@@ -9,7 +9,7 @@ use axum::{
 use crate::api::{AppState, api_error};
 
 /// Stream an attachment (lazy-downloading from Signal CDN on first access and caching encrypted).
-/// Supports HTTP `Range` requests for smooth audio/video playback and neutralizes active HTML/SVG MIME types.
+/// Enforces parent deletion/expiration tombstones, RFC 5987 filenames, `no-store`, and HTTP `Range`.
 pub async fn get_attachment(
     State(state): State<Arc<AppState>>,
     Path(attachment_id): Path<String>,
@@ -21,6 +21,11 @@ pub async fn get_attachment(
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     };
 
+    if row.parent_deleted || row.parent_expired {
+        return api_error(StatusCode::NOT_FOUND, "attachment is no longer available")
+            .into_response();
+    }
+
     let plaintext = if row.view.downloaded
         && let Some(rel) = &row.local_blob_path
     {
@@ -28,18 +33,18 @@ pub async fn get_attachment(
         match tokio::fs::read(&full_path).await {
             Ok(enc) => match state.keys.decrypt_blob(attachment_id.as_bytes(), &enc) {
                 Ok(pt) => pt,
-                Err(_) => match state.engine.download_attachment(attachment_id.clone()).await {
+                Err(_) => match state.engine.download_attachment(&attachment_id, true).await {
                     Ok(pt) => pt,
                     Err(err) => return api_error(StatusCode::BAD_GATEWAY, err).into_response(),
                 },
             },
-            Err(_) => match state.engine.download_attachment(attachment_id.clone()).await {
+            Err(_) => match state.engine.download_attachment(&attachment_id, true).await {
                 Ok(pt) => pt,
                 Err(err) => return api_error(StatusCode::BAD_GATEWAY, err).into_response(),
             },
         }
     } else {
-        match state.engine.download_attachment(attachment_id.clone()).await {
+        match state.engine.download_attachment(&attachment_id, false).await {
             Ok(pt) => pt,
             Err(err) => return api_error(StatusCode::BAD_GATEWAY, err).into_response(),
         }
@@ -49,40 +54,40 @@ pub async fn get_attachment(
     let total_len = plaintext.len();
 
     let disposition = if force_download {
-        let fname = row
-            .view
-            .file_name
-            .as_deref()
-            .unwrap_or("attachment.bin")
-            .replace(['"', '\r', '\n', '\\'], "_");
-        Some(format!("attachment; filename=\"{fname}\""))
+        Some(build_attachment_disposition(row.view.file_name.as_deref()))
     } else {
         None
     };
 
-    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
-        && let Some((start, end)) = parse_single_range(range_hdr, total_len)
-    {
-        let slice = plaintext[start..=end].to_vec();
-        let mut res = (StatusCode::PARTIAL_CONTENT, slice).into_response();
-        let h = res.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(&safe_ct) {
-            h.insert(header::CONTENT_TYPE, v);
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_single_range(range_hdr, total_len) {
+            Some((start, end)) => {
+                let slice = plaintext[start..=end].to_vec();
+                let mut res = (StatusCode::PARTIAL_CONTENT, slice).into_response();
+                let h = res.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(&safe_ct) {
+                    h.insert(header::CONTENT_TYPE, v);
+                }
+                h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                    h.insert(header::CONTENT_RANGE, v);
+                }
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if let Some(d) = disposition
+                    && let Ok(v) = HeaderValue::from_str(&d)
+                {
+                    h.insert(header::CONTENT_DISPOSITION, v);
+                }
+                return res;
+            }
+            None => {
+                let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    res.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return res;
+            }
         }
-        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
-            h.insert(header::CONTENT_RANGE, v);
-        }
-        h.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=86400"),
-        );
-        if let Some(d) = disposition
-            && let Ok(v) = HeaderValue::from_str(&d)
-        {
-            h.insert(header::CONTENT_DISPOSITION, v);
-        }
-        return res;
     }
 
     let mut res = (StatusCode::OK, plaintext).into_response();
@@ -91,10 +96,7 @@ pub async fn get_attachment(
         h.insert(header::CONTENT_TYPE, v);
     }
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(d) = disposition
         && let Ok(v) = HeaderValue::from_str(&d)
     {
@@ -104,9 +106,15 @@ pub async fn get_attachment(
 }
 
 fn sanitize_content_type(raw: &str) -> (String, bool) {
-    let lower = raw.trim().to_ascii_lowercase();
+    // Strip MIME parameters (e.g. `audio/ogg; codecs=opus` -> `audio/ogg`) before allowlisting.
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let inline_safe = matches!(
-        lower.as_str(),
+        base.as_str(),
         "image/jpeg"
             | "image/png"
             | "image/gif"
@@ -120,13 +128,42 @@ fn sanitize_content_type(raw: &str) -> (String, bool) {
             | "audio/ogg"
             | "audio/webm"
             | "audio/wav"
-            | "application/pdf"
     );
     if inline_safe {
-        (lower, false)
+        (base, false)
     } else {
         ("application/octet-stream".to_string(), true)
     }
+}
+
+/// Builds an always-ASCII-valid `Content-Disposition: attachment` header with RFC 5987 UTF-8 `filename*`.
+fn build_attachment_disposition(file_name: Option<&str>) -> String {
+    let raw = file_name.unwrap_or("attachment.bin");
+    let ascii_fallback: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if ascii_fallback.trim().is_empty() {
+        "attachment.bin"
+    } else {
+        ascii_fallback.trim()
+    };
+
+    let mut pct_encoded = String::new();
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            pct_encoded.push(*b as char);
+        } else {
+            pct_encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{pct_encoded}")
 }
 
 fn parse_single_range(header_val: &str, total: usize) -> Option<(usize, usize)> {
@@ -136,6 +173,15 @@ fn parse_single_range(header_val: &str, total: usize) -> Option<(usize, usize)> 
     let spec = header_val.strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
     let (start_s, end_s) = first.split_once('-')?;
+    if start_s.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix: usize = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
     let start: usize = start_s.parse().ok()?;
     if start >= total {
         return None;
@@ -156,10 +202,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn neutralizes_active_content_types() {
+    fn neutralizes_active_content_types_and_preserves_voice_notes() {
         assert_eq!(sanitize_content_type("image/jpeg"), ("image/jpeg".into(), false));
-        assert_eq!(sanitize_content_type("video/mp4"), ("video/mp4".into(), false));
-        assert_eq!(sanitize_content_type("audio/ogg"), ("audio/ogg".into(), false));
+        assert_eq!(
+            sanitize_content_type("audio/ogg; codecs=opus"),
+            ("audio/ogg".into(), false)
+        );
+        assert_eq!(
+            sanitize_content_type("application/pdf"),
+            ("application/octet-stream".into(), true)
+        );
         assert_eq!(
             sanitize_content_type("image/svg+xml"),
             ("application/octet-stream".into(), true)
@@ -171,9 +223,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_byte_ranges_safely() {
+    fn encodes_non_ascii_disposition_cleanly() {
+        let hdr = build_attachment_disposition(Some("résumé 🚀.pdf"));
+        assert!(HeaderValue::from_str(&hdr).is_ok());
+        assert!(hdr.starts_with("attachment; filename=\""));
+        assert!(hdr.contains("filename*=UTF-8''"));
+    }
+
+    #[test]
+    fn parses_byte_ranges_including_suffix() {
         assert_eq!(parse_single_range("bytes=0-99", 500), Some((0, 99)));
         assert_eq!(parse_single_range("bytes=400-", 500), Some((400, 499)));
+        assert_eq!(parse_single_range("bytes=-50", 500), Some((450, 499)));
         assert_eq!(parse_single_range("bytes=400-9999", 500), Some((400, 499)));
         assert_eq!(parse_single_range("bytes=500-600", 500), None);
         assert_eq!(parse_single_range("bytes=200-100", 500), None);

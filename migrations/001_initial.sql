@@ -1,4 +1,4 @@
--- Encrypted application database schema (SQLCipher + FTS5)
+-- Encrypted application database schema (SQLCipher + external-content rowid FTS5)
 -- Kept separate from presage.db so upstream presage-store-sqlite migrations never collide.
 
 CREATE TABLE IF NOT EXISTS kv (
@@ -8,13 +8,15 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY NOT NULL,          -- "contact:<uuid>" | "group:<hex_master_key>" | "self:<uuid>"
+    id TEXT PRIMARY KEY NOT NULL,          -- "contact:<uuid>" | "group:<opaque_sha256_prefix>"
     kind TEXT NOT NULL,                    -- "contact" | "group" | "self"
     title TEXT NOT NULL,
     phone_number TEXT,
     username TEXT,
     avatar_path TEXT,
     avatar_color TEXT,
+    group_master_key_hex TEXT,             -- server-side only; never serialized to browser
+    group_v2_id_hex TEXT,                  -- derived GroupV2 identifier for typing/lookup
     archived INTEGER NOT NULL DEFAULT 0,
     pinned_order INTEGER,
     muted_until_ms INTEGER,
@@ -33,13 +35,16 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE INDEX IF NOT EXISTS idx_conversations_sort
     ON conversations (archived ASC, pinned_order ASC, last_message_ts DESC);
 
+CREATE INDEX IF NOT EXISTS idx_conversations_group_v2
+    ON conversations (group_v2_id_hex) WHERE group_v2_id_hex IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS contacts (
     aci TEXT PRIMARY KEY NOT NULL,
     pni TEXT,
     phone_number TEXT,
     username TEXT,
     display_name TEXT NOT NULL,
-    profile_key_b64 TEXT,
+    profile_key_b64 TEXT,                  -- server-side only; never returned by /api/contacts
     avatar_path TEXT,
     blocked INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
@@ -73,28 +78,37 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_conv_sender_ts
 CREATE INDEX IF NOT EXISTS idx_messages_conv_ts
     ON messages (conversation_id, timestamp_ms DESC);
 
--- Full-text search index over message bodies
+CREATE INDEX IF NOT EXISTS idx_messages_sender_ts
+    ON messages (sender_aci, timestamp_ms);
+
+CREATE INDEX IF NOT EXISTS idx_messages_expiring
+    ON messages (expire_start_ms, expires_in_seconds)
+    WHERE expires_in_seconds IS NOT NULL AND expires_in_seconds > 0;
+
+-- External-content rowid-keyed FTS5 index (O(log N) updates & deletes, zero quadratic scans)
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    message_id UNINDEXED,
-    conversation_id UNINDEXED,
     body,
+    content = 'messages',
+    content_rowid = 'rowid',
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages WHEN NEW.body IS NOT NULL AND NEW.deleted = 0 BEGIN
-    INSERT INTO messages_fts (message_id, conversation_id, body)
-    VALUES (NEW.id, NEW.conversation_id, NEW.body);
+    INSERT INTO messages_fts (rowid, body) VALUES (NEW.rowid, NEW.body);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF body, deleted ON messages BEGIN
-    DELETE FROM messages_fts WHERE message_id = OLD.id;
-    INSERT INTO messages_fts (message_id, conversation_id, body)
-    SELECT NEW.id, NEW.conversation_id, NEW.body
+    INSERT INTO messages_fts (messages_fts, rowid, body)
+    SELECT 'delete', OLD.rowid, OLD.body
+    WHERE OLD.body IS NOT NULL AND OLD.deleted = 0;
+
+    INSERT INTO messages_fts (rowid, body)
+    SELECT NEW.rowid, NEW.body
     WHERE NEW.body IS NOT NULL AND NEW.deleted = 0;
 END;
 
-CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-    DELETE FROM messages_fts WHERE message_id = OLD.id;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages WHEN OLD.body IS NOT NULL AND OLD.deleted = 0 BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', OLD.rowid, OLD.body);
 END;
 
 CREATE TABLE IF NOT EXISTS reactions (
@@ -110,7 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_reactions_message
     ON reactions (message_id);
 
 CREATE TABLE IF NOT EXISTS attachments (
-    id TEXT PRIMARY KEY NOT NULL,          -- random UUIDv4
+    id TEXT PRIMARY KEY NOT NULL,          -- deterministic hash ID per (message_id, index)
     message_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     content_type TEXT NOT NULL,
@@ -122,9 +136,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     is_voice_note INTEGER NOT NULL DEFAULT 0,
     is_gif INTEGER NOT NULL DEFAULT 0,
     blur_hash TEXT,
-    -- Signal AttachmentPointer serialized as JSON for lazy CDN fetch on first view
     pointer_json TEXT,
-    -- Relative path under DATA_DIR/attachments (AES-256-GCM encrypted blob) once downloaded
     local_blob_path TEXT,
     downloaded INTEGER NOT NULL DEFAULT 0,
     download_error TEXT,

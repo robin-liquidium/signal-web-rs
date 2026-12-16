@@ -46,10 +46,20 @@ pub async fn skip_history(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-pub async fn unlink(State(state): State<Arc<AppState>>) -> Response {
-    match state.engine.unlink().await {
+#[derive(Debug, Deserialize, Default)]
+pub struct UnlinkPayload {
+    #[serde(default)]
+    pub force: bool,
+}
+
+pub async fn unlink(
+    State(state): State<Arc<AppState>>,
+    payload: Option<Json<UnlinkPayload>>,
+) -> Response {
+    let force = payload.map(|p| p.0.force).unwrap_or(false);
+    match state.engine.unlink(force).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err).into_response(),
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, err).into_response(),
     }
 }
 

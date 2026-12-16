@@ -131,7 +131,11 @@
             <strong>{hit.conversation_title}</strong>
             <span class="time">{formatTime(hit.timestamp_ms)}</span>
           </div>
-          <div class="hit-snippet">{@html hit.snippet}</div>
+          <div class="hit-snippet">
+            {#each hit.segments as seg}
+              {#if seg.matched}<mark>{seg.text}</mark>{:else}{seg.text}{/if}
+            {/each}
+          </div>
         </button>
       {/each}
       {#if !searching && searchHits.length === 0}

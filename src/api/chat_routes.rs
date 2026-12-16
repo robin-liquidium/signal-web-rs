@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    body::Bytes,
-    extract::{Multipart, Path, Query, Request, State},
+    extract::{FromRequest, Multipart, Path, Query, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::api::{AppState, api_error};
+use crate::db::ContactPublicView;
 use crate::signal::StagedUpload;
 
 pub async fn list_conversations(State(state): State<Arc<AppState>>) -> Response {
@@ -22,7 +22,10 @@ pub async fn list_conversations(State(state): State<Arc<AppState>>) -> Response 
 
 pub async fn list_contacts(State(state): State<Arc<AppState>>) -> Response {
     match state.db.list_contacts().await {
-        Ok(list) => Json(json!({ "contacts": list })).into_response(),
+        Ok(list) => {
+            let public: Vec<ContactPublicView> = list.into_iter().map(Into::into).collect();
+            Json(json!({ "contacts": public })).into_response()
+        }
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
@@ -42,10 +45,21 @@ pub async fn start_chat(
     }
 }
 
+/// Distinguishes omitted JSON field (`None`) from explicit `null` (`Some(None)`) so unpinning works.
+fn deserialize_nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateConversationPayload {
     pub archived: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub pinned_order: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub muted_until_ms: Option<Option<i64>>,
 }
 
@@ -56,7 +70,12 @@ pub async fn update_conversation(
 ) -> Response {
     match state
         .db
-        .update_conversation_flags(&id, payload.archived, payload.pinned_order, payload.muted_until_ms)
+        .update_conversation_flags(
+            &id,
+            payload.archived,
+            payload.pinned_order,
+            payload.muted_until_ms,
+        )
         .await
     {
         Ok(Some(conv)) => Json(json!({ "conversation": conv })).into_response(),
@@ -98,7 +117,6 @@ pub struct SendMessageJson {
     pub quote_text: Option<String>,
 }
 
-/// Accepts either `application/json` (text/quote) or `multipart/form-data` (text + attachments).
 pub async fn send_message(
     State(state): State<Arc<AppState>>,
     Path(conversation_id): Path<String>,
@@ -120,6 +138,7 @@ pub async fn send_message(
         let mut quote_author: Option<String> = None;
         let mut quote_text: Option<String> = None;
         let mut uploads: Vec<StagedUpload> = Vec::new();
+        let mut total_upload_bytes: usize = 0;
 
         loop {
             let field = match multipart.next_field().await {
@@ -156,18 +175,32 @@ pub async fn send_message(
                     }
                 }
                 "file" | "files" | "attachment" | "attachments" => {
+                    if uploads.len() >= 10 {
+                        return api_error(StatusCode::BAD_REQUEST, "max 10 attachments per message")
+                            .into_response();
+                    }
                     let file_name = field.file_name().map(ToOwned::to_owned);
                     let content_type = field
                         .content_type()
                         .map(ToOwned::to_owned)
                         .or_else(|| {
-                            file_name
-                                .as_deref()
-                                .map(|n| mime_guess::from_path(n).first_or_octet_stream().to_string())
+                            file_name.as_deref().map(|n| {
+                                mime_guess::from_path(n)
+                                    .first_or_octet_stream()
+                                    .to_string()
+                            })
                         })
                         .unwrap_or_else(|| "application/octet-stream".to_string());
                     match field.bytes().await {
                         Ok(bytes) if !bytes.is_empty() => {
+                            total_upload_bytes += bytes.len();
+                            if total_upload_bytes > 55 * 1024 * 1024 {
+                                return api_error(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "total attachment size exceeds 55 MiB limit",
+                                )
+                                .into_response();
+                            }
                             uploads.push(StagedUpload {
                                 content_type,
                                 file_name,
@@ -183,7 +216,7 @@ pub async fn send_message(
         }
         (body, quote_ts, quote_author, quote_text, uploads)
     } else {
-        let bytes = match axum::body::to_bytes(req.into_body(), 2 * 1024 * 1024).await {
+        let bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
             Ok(b) => b,
             Err(err) => return api_error(StatusCode::BAD_REQUEST, err).into_response(),
         };
@@ -359,7 +392,3 @@ pub async fn search_messages(
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
-
-use axum::extract::FromRequest;
-#[allow(unused_imports)]
-use Bytes as _UnusedBytes;

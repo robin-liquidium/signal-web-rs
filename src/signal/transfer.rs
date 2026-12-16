@@ -1,12 +1,4 @@
 //! Link-and-Sync message history transfer (Signal's `/v1/devices/transfer_archive` + CDN download).
-//!
-//! Protocol summary:
-//! 1. Linking QR code advertises `capabilities=backup5`.
-//! 2. Phone includes a one-time 32-byte `ephemeral_backup_key` in `ProvisionMessage`.
-//! 3. Newly linked device long-polls `GET /v1/devices/transfer_archive?timeout=55` (up to 1 hour).
-//! 4. Server returns `{ "cdn": <u32>, "key": "<str>" }` (or `CONTINUE_WITHOUT_UPLOAD` / `RELINK_REQUESTED`).
-//! 5. Client streams `/attachments/{key}` from that CDN to a private temporary file and hands it to
-//!    [`crate::signal::importer::import_archive_file`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,16 +13,14 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tracing::{info, warn};
+use zeroize::Zeroize;
 
 /// Query parameter value on `sgnl://linkdevice?...&capabilities=backup5` that causes Signal iOS /
 /// Android to prompt the user to transfer message history to this linked device.
 pub const LINK_CAPABILITY: &str = "backup5";
 
-/// Total time Signal Desktop waits for the primary phone to finish preparing and uploading.
 const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
-/// Per long-poll request timeout (kept below reqwest's ~65s timeout).
 const POLL_TIMEOUT: Duration = Duration::from_secs(55);
-/// Safety ceiling on downloaded archive size (archive holds text + attachment pointers, not blobs).
 const MAX_ARCHIVE_BYTES: u64 = 2_000_000_000;
 const DOWNLOAD_ATTEMPTS: u32 = 3;
 const USER_AGENT: &str = concat!("signal-web-rs/", env!("CARGO_PKG_VERSION"));
@@ -78,18 +68,33 @@ impl Drop for TempArchiveGuard {
         if let Err(err) = std::fs::remove_file(&self.0)
             && err.kind() != std::io::ErrorKind::NotFound
         {
-            warn!(error = %err, path = %self.0.display(), "failed to clean up temp history archive");
+            warn!(error = %err, "failed to clean up temp history archive");
+        }
+    }
+}
+
+/// Sweep any leftover temporary history-transfer files from an earlier crash.
+pub fn sweep_stale_transfer_files(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with("history-transfer") {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
 /// Construct an identified `PushService` from `presage::manager::RegistrationData`.
-///
-/// Upstream `presage` keeps `RegistrationData::password` `pub(crate)`, while deriving `Serialize`,
-/// so we read the serialized field cleanly without needing a fork of `presage`.
 pub fn identified_push_service(reg: &RegistrationData) -> Result<PushService> {
-    let reg_json = serde_json::to_value(reg).context("serialize RegistrationData")?;
-    let password = reg_json
+    let mut reg_json = serde_json::to_string(reg).context("serialize RegistrationData")?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&reg_json).context("parse RegistrationData JSON")?;
+    reg_json.zeroize();
+
+    let mut password = parsed
         .get("password")
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned)
@@ -103,9 +108,10 @@ pub fn identified_push_service(reg: &RegistrationData) -> Result<PushService> {
         aci: Some(reg.service_ids.aci),
         pni: Some(reg.service_ids.pni),
         phonenumber,
-        password: Some(password),
+        password: Some(password.clone()),
         device_id: reg.device_id.and_then(|d| d.try_into().ok()),
     };
+    password.zeroize();
 
     Ok(PushService::new(
         reg.signal_servers,
@@ -139,12 +145,11 @@ pub async fn poll_transfer_archive_once(
                 serde_json::from_slice(&bytes).context("parse transfer_archive JSON")?;
             Ok(Some(parsed.into()))
         }
-        reqwest::StatusCode::UNAUTHORIZED => {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
             bail!("UNAUTHORIZED: linked device credentials were rejected by Signal")
         }
         status => {
-            let body = response.text().await.unwrap_or_default();
-            bail!("unexpected transfer_archive status {status}: {body}");
+            bail!("unexpected transfer_archive HTTP status {status}");
         }
     }
 }
@@ -185,7 +190,17 @@ pub async fn wait_for_transfer_archive(
                         continue;
                     }
                     Ok(Some(archive)) => {
-                        info!(waited_secs = started.elapsed().as_secs(), ?archive, "received transfer_archive answer");
+                        match &archive {
+                            TransferArchive::Uploaded { cdn, .. } => {
+                                info!(waited_secs = started.elapsed().as_secs(), cdn, "received history archive upload locator");
+                            }
+                            TransferArchive::RelinkRequested => {
+                                info!(waited_secs = started.elapsed().as_secs(), "phone requested relink");
+                            }
+                            TransferArchive::ContinueWithoutUpload => {
+                                info!(waited_secs = started.elapsed().as_secs(), "phone continued without history upload");
+                            }
+                        }
                         return Ok(archive);
                     }
                     Err(err) => {
@@ -212,12 +227,13 @@ pub async fn wait_for_transfer_archive(
     bail!("timed out after 60 minutes waiting for phone to upload history archive")
 }
 
-/// Stream the encrypted history archive from Signal's CDN to `dest_path`.
+/// Stream the encrypted history archive from Signal's CDN to a private `0600` file.
 pub async fn download_transfer_archive<F>(
     reg: &RegistrationData,
     cdn: u32,
     cdn_key: &str,
     dest_path: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
     mut on_progress: F,
 ) -> Result<u64>
 where
@@ -225,11 +241,15 @@ where
 {
     let mut last_err = None;
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        match download_once(reg, cdn, cdn_key, dest_path, &mut on_progress).await {
+        if *cancel_rx.borrow() {
+            bail!("history transfer cancelled by user");
+        }
+        match download_once(reg, cdn, cdn_key, dest_path, cancel_rx, &mut on_progress).await {
             Ok(bytes) => {
                 info!(bytes, cdn, "downloaded encrypted history transfer archive");
                 return Ok(bytes);
             }
+            Err(err) if *cancel_rx.borrow() => return Err(err),
             Err(err) if attempt < DOWNLOAD_ATTEMPTS => {
                 warn!(attempt, error = %err, "history archive download failed; retrying");
                 last_err = Some(err);
@@ -246,6 +266,7 @@ async fn download_once<F>(
     cdn: u32,
     cdn_key: &str,
     dest_path: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
     on_progress: &mut F,
 ) -> Result<u64>
 where
@@ -272,17 +293,32 @@ where
         bail!("history archive exceeds safety limit ({len} bytes > {MAX_ARCHIVE_BYTES})");
     }
 
-    let mut file = tokio::fs::File::create(dest_path)
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
+        .open(dest_path)
         .await
-        .with_context(|| format!("create temp archive file {}", dest_path.display()))?;
+        .with_context(|| format!("create private archive file {}", dest_path.display()))?;
 
     let mut downloaded: u64 = 0;
     let mut last_report: u64 = 0;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("read history archive chunk")?
-    {
+    loop {
+        if *cancel_rx.borrow() {
+            bail!("history transfer cancelled by user");
+        }
+        let chunk_opt = tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    bail!("history transfer cancelled by user");
+                }
+                continue;
+            }
+            c = response.chunk() => c.context("read history archive chunk")?,
+        };
+        let Some(chunk) = chunk_opt else { break };
         downloaded += chunk.len() as u64;
         if downloaded > MAX_ARCHIVE_BYTES {
             bail!("history archive exceeded safety limit during download");

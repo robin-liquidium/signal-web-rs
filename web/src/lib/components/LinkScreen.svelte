@@ -44,6 +44,10 @@
     }
   }
 
+  let qrDataUrl = $derived(
+    status.qr_svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(status.qr_svg)}` : null
+  );
+
   function formatBytes(n: number): string {
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -108,9 +112,9 @@
         <button class="btn" onclick={skipHistory}>Skip history &amp; open chats</button>
       </div>
     {:else if status.state === 'awaiting_qr_scan'}
-      {#if status.qr_svg}
-        <div class="qr-box" aria-label="Signal linking QR code">
-          {@html status.qr_svg}
+      {#if qrDataUrl}
+        <div class="qr-box">
+          <img src={qrDataUrl} alt="Signal linking QR code" width="240" height="240" />
         </div>
         <ol class="steps">
           <li>Open <strong>Signal</strong> on your phone</li>
@@ -189,7 +193,8 @@
     border-radius: 14px;
     border: 1px solid var(--border);
   }
-  .qr-box :global(svg) {
+  .qr-box img {
+    display: block;
     width: 240px;
     height: 240px;
   }

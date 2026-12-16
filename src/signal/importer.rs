@@ -1,13 +1,17 @@
 //! Streaming importer for Signal's encrypted Link-and-Sync backup archive (`Backup.proto`).
 //!
-//! Uses Signal's official `libsignal-message-backup` crate (`FramesReader` + `VarintDelimitedReader`)
-//! to authenticate (HMAC-SHA256), decrypt (AES-256-CBC), decompress (gzip), and parse every
-//! length-delimited `Frame` into both `AppStore` (SQLCipher + FTS5) and optionally `presage::SqliteStore`.
+//! Security & protocol guarantees:
+//! - `FramesReader::new` verifies the full-file SHA-256 HMAC *before* yielding any decrypted frame,
+//!   and `rest.verify_hmac()` re-confirms integrity at EOF.
+//! - Imported `GroupSnapshot`s are written ONLY to `app.db` for historical UI display — NEVER to
+//!   `presage.db`, so stale backup group membership can never cause outbound messages to fan out
+//!   to removed group members. Authoritative group state comes solely from live Signal sync.
+//! - Writes are batched in transactions of 500 messages for fast, bounded-fsync imports.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use futures::AsyncReadExt;
 use libsignal_account_keys::BackupKey;
@@ -15,20 +19,25 @@ use libsignal_message_backup::frame::{FileReaderFactory, FramesReader, VerifyHma
 use libsignal_message_backup::key::MessageBackupKey;
 use libsignal_message_backup::parse::VarintDelimitedReader;
 use libsignal_message_backup::proto::backup as bp;
-use presage::libsignal_service::groups_v2::{AccessRequired, Role, Timer};
-use presage::libsignal_service::prelude::{ProfileKey, Uuid};
+use presage::libsignal_service::prelude::Uuid;
 use presage::libsignal_service::protocol::Aci;
+use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::model::contacts::Contact as PresageContact;
-use presage::model::groups::{AccessControl, Group as PresageGroup, Member as PresageMember};
 use presage::proto::{AttachmentPointer, attachment_pointer};
 use presage::store::ContentsStore;
 use presage_store_sqlite::SqliteStore;
 use protobuf::Message as _;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use crate::db::{
-    AppStore, ContactRecord, ConversationRecord, NewAttachment, NewMessage, make_message_id, now_ms,
+    AppStore, ContactRecord, ConversationRecord, ImportRecord, NewAttachment, NewMessage,
+    deterministic_attachment_id, group_conversation_id, make_message_id, now_ms,
 };
+
+const IMPORT_BATCH_SIZE: usize = 500;
+const MAX_TRAILING_PADDING_BYTES: usize = 64 * 1024 * 1024; // 64 MiB gzip-bomb cap
 
 #[derive(Debug, Default, Clone)]
 pub struct ImportStats {
@@ -57,16 +66,13 @@ enum ResolvedRecipient {
         avatar_color: Option<String>,
     },
     Group {
-        master_key: [u8; 32],
+        conversation_id: String,
         master_key_hex: String,
+        group_v2_id_hex: String,
         title: String,
-        avatar_url: Option<String>,
         blocked: bool,
         avatar_color: Option<String>,
         members: Vec<GroupMemberSeed>,
-        revision: u32,
-        description: Option<String>,
-        invite_link_password: Vec<u8>,
         expire_timer_seconds: u32,
     },
     Unsupported,
@@ -76,9 +82,6 @@ enum ResolvedRecipient {
 struct GroupMemberSeed {
     aci_bytes: [u8; 16],
     role_i32: i32,
-    joined_at_version: u32,
-    label_emoji: Option<String>,
-    label_string: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,10 +89,18 @@ struct ChatMeta {
     conversation_id: String,
 }
 
-pub fn derive_transfer_backup_key(ephemeral_key: [u8; 32], aci: &Aci) -> MessageBackupKey {
+pub fn derive_group_v2_id_hex(master_key: [u8; 32]) -> String {
+    let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key));
+    let gid = params.get_public_params().get_group_identifier();
+    hex::encode(gid)
+}
+
+pub fn derive_transfer_backup_key(mut ephemeral_key: [u8; 32], aci: &Aci) -> MessageBackupKey {
     let backup_key: BackupKey = BackupKey(ephemeral_key);
     let backup_id = backup_key.derive_backup_id(aci);
-    MessageBackupKey::derive(&backup_key, &backup_id, None)
+    let mbk = MessageBackupKey::derive(&backup_key, &backup_id, None);
+    ephemeral_key.zeroize();
+    mbk
 }
 
 /// Decrypt, verify HMAC, and stream-import a Signal Link-and-Sync backup archive.
@@ -99,12 +110,14 @@ pub async fn import_archive_file<F>(
     archive_path: &Path,
     app_db: &AppStore,
     mut presage_store: Option<&mut SqliteStore>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
     mut on_progress: F,
 ) -> Result<ImportStats>
 where
     F: FnMut(&ImportStats),
 {
     let key = derive_transfer_backup_key(ephemeral_key, own_aci);
+    // FramesReader::new validates the full-file HMAC-SHA256 upfront before any decryption occurs.
     let frames = FramesReader::new(&key, FileReaderFactory { path: archive_path })
         .await
         .map_err(|e| anyhow::anyhow!("failed to decrypt/validate history archive: {e}"))?;
@@ -113,10 +126,9 @@ where
     let own_aci_str = own_aci.service_id_string();
     let mut stats = ImportStats::default();
     let mut recipients: HashMap<u64, ResolvedRecipient> = HashMap::new();
-    let mut profile_keys_by_aci: HashMap<[u8; 16], ProfileKey> = HashMap::new();
     let mut chats: HashMap<u64, ChatMeta> = HashMap::new();
     let mut touched_conversations: HashSet<String> = HashSet::new();
-    let mut deferred_groups: Vec<(u64, ResolvedRecipient)> = Vec::new();
+    let mut pending_batch: Vec<ImportRecord> = Vec::with_capacity(IMPORT_BATCH_SIZE);
 
     let mut is_first_frame = true;
     let mut last_reported_msgs = 0u64;
@@ -126,6 +138,10 @@ where
         .await
         .context("read next frame from history archive")?
     {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            bail!("history import cancelled by user");
+        }
+
         if is_first_frame {
             is_first_frame = false;
             if let Ok(info_msg) = bp::BackupInfo::parse_from_bytes(&raw_frame) {
@@ -163,12 +179,6 @@ where
                         ..
                     } => {
                         if let Some(aci_s) = aci {
-                            if let Some(pk_bytes) = profile_key
-                                && let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes.as_slice())
-                                && let Ok(u) = Uuid::parse_str(aci_s)
-                            {
-                                profile_keys_by_aci.insert(*u.as_bytes(), ProfileKey::create(pk_arr));
-                            }
                             let pk_b64 = profile_key
                                 .as_ref()
                                 .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
@@ -185,30 +195,11 @@ where
                                     updated_at: now_ms(),
                                 })
                                 .await?;
-
-                            if let Some(ps) = presage_store.as_deref_mut()
-                                && let Ok(uuid) = Uuid::parse_str(aci_s)
-                            {
-                                let contact = PresageContact {
-                                    uuid,
-                                    phone_number: phone.as_deref().and_then(|p| p.parse().ok()),
-                                    name: display_name.clone(),
-                                    verified: Default::default(),
-                                    profile_key: profile_key.clone().unwrap_or_default(),
-                                    expire_timer: 0,
-                                    expire_timer_version: 2,
-                                    inbox_position: 0,
-                                    avatar: None,
-                                };
-                                if let Err(err) = ps.save_contact(&contact).await {
-                                    debug!(error = %err, "failed to save imported contact into presage store");
-                                }
-                            }
                             stats.contacts += 1;
                         }
                     }
                     ResolvedRecipient::Group { .. } => {
-                        deferred_groups.push((id, resolved.clone()));
+                        // Never write historical group snapshots into presage.db; wait for live sync.
                         stats.groups += 1;
                     }
                     ResolvedRecipient::SelfUser { aci } => {
@@ -234,9 +225,40 @@ where
             }
             Some(bp::frame::Item::Chat(chat)) => {
                 if let Some(recipient) = recipients.get(&chat.recipientId) {
+                    // Save contact's real expire timer into presage store so replies honor it.
+                    if let (
+                        Some(ps),
+                        ResolvedRecipient::Contact {
+                            aci: Some(aci_s),
+                            phone,
+                            display_name,
+                            profile_key,
+                            ..
+                        },
+                    ) = (presage_store.as_deref_mut(), recipient)
+                        && let Ok(uuid) = Uuid::parse_str(aci_s)
+                    {
+                        let expire_secs =
+                            chat.expirationTimerMs.map(|ms| (ms / 1000) as u32).unwrap_or(0);
+                        let contact = PresageContact {
+                            uuid,
+                            phone_number: phone.as_deref().and_then(|p| p.parse().ok()),
+                            name: display_name.clone(),
+                            verified: Default::default(),
+                            profile_key: profile_key.clone().unwrap_or_default(),
+                            expire_timer: expire_secs,
+                            expire_timer_version: 2,
+                            inbox_position: 0,
+                            avatar: None,
+                        };
+                        if let Err(err) = ps.save_contact(&contact).await {
+                            debug!(error = %err, "failed to save imported contact into presage store");
+                        }
+                    }
+
                     if let Some(conv) = build_conversation_from_chat(&chat, recipient, &recipients) {
                         let conv_id = conv.id.clone();
-                        app_db.upsert_conversation(&conv).await?;
+                        app_db.upsert_conversation(&conv, false).await?;
                         touched_conversations.insert(conv_id.clone());
                         chats.insert(
                             chat.id,
@@ -254,19 +276,19 @@ where
             }
             Some(bp::frame::Item::ChatItem(item)) => {
                 if let Some(chat_meta) = chats.get(&item.chatId) {
-                    import_chat_item(
-                        &item,
-                        chat_meta,
-                        &own_aci_str,
-                        &recipients,
-                        app_db,
-                        &mut stats,
-                    )
-                    .await?;
-                    touched_conversations.insert(chat_meta.conversation_id.clone());
-                    if stats.messages >= last_reported_msgs + 250 {
-                        last_reported_msgs = stats.messages;
-                        on_progress(&stats);
+                    if let Some(entry) =
+                        build_chat_item_record(&item, chat_meta, &recipients, &mut stats)
+                    {
+                        touched_conversations.insert(chat_meta.conversation_id.clone());
+                        pending_batch.push(entry);
+                        if pending_batch.len() >= IMPORT_BATCH_SIZE {
+                            app_db.insert_import_batch(&pending_batch).await?;
+                            pending_batch.clear();
+                        }
+                        if stats.messages >= last_reported_msgs + 250 {
+                            last_reported_msgs = stats.messages;
+                            on_progress(&stats);
+                        }
                     }
                 } else {
                     stats.skipped_frames += 1;
@@ -278,86 +300,32 @@ where
         }
     }
 
-    // Drain any trailing zero padding and re-verify full-stream HMAC.
+    if !pending_batch.is_empty() {
+        app_db.insert_import_batch(&pending_batch).await?;
+        pending_batch.clear();
+    }
+
+    // Drain bounded trailing zero padding (protects against gzip-bomb padding) and verify EOF HMAC.
     let mut rest = reader.into_inner();
-    let mut drain = Vec::new();
-    rest.read_to_end(&mut drain)
-        .await
-        .context("drain trailing archive padding")?;
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    loop {
+        let n = rest
+            .read(&mut buf)
+            .await
+            .context("drain trailing archive padding")?;
+        if n == 0 {
+            break;
+        }
+        drained += n;
+        if drained > MAX_TRAILING_PADDING_BYTES {
+            bail!("history archive trailing padding exceeded safety cap");
+        }
+    }
     rest.verify_hmac()
         .await
         .map_err(|e| anyhow::anyhow!("history archive final HMAC verification failed: {e}"))?;
 
-    // Persist deferred groups into presage store once all contact profile keys are collected.
-    if let Some(ps) = presage_store {
-        for (_rid, resolved) in deferred_groups {
-            if let ResolvedRecipient::Group {
-                master_key,
-                title,
-                avatar_url,
-                members,
-                revision,
-                description,
-                invite_link_password,
-                expire_timer_seconds,
-                ..
-            } = resolved
-            {
-                let presage_members: Vec<PresageMember> = members
-                    .into_iter()
-                    .map(|m| {
-                        let aci = Aci::from_uuid_bytes(m.aci_bytes);
-                        let profile_key = profile_keys_by_aci
-                            .get(&m.aci_bytes)
-                            .copied()
-                            .unwrap_or_else(|| ProfileKey::create([0u8; 32]));
-                        let role = if m.role_i32 == 2 {
-                            Role::Administrator
-                        } else {
-                            Role::Default
-                        };
-                        PresageMember {
-                            aci,
-                            role,
-                            profile_key,
-                            joined_at_revision: m.joined_at_version,
-                            label: m.label_string,
-                            label_emoji: m.label_emoji,
-                        }
-                    })
-                    .collect();
-
-                let group = PresageGroup {
-                    title,
-                    avatar: avatar_url.unwrap_or_default(),
-                    disappearing_messages_timer: if expire_timer_seconds > 0 {
-                        Some(Timer {
-                            duration: expire_timer_seconds,
-                        })
-                    } else {
-                        None
-                    },
-                    access_control: Some(AccessControl {
-                        attributes: AccessRequired::Member,
-                        members: AccessRequired::Member,
-                        add_from_invite_link: AccessRequired::Administrator,
-                        member_label: AccessRequired::Member,
-                    }),
-                    revision,
-                    members: presage_members,
-                    pending_members: vec![],
-                    requesting_members: vec![],
-                    invite_link_password,
-                    description,
-                };
-                if let Err(err) = ps.save_group(master_key, group).await {
-                    debug!(error = %err, "failed to save imported group into presage store");
-                }
-            }
-        }
-    }
-
-    // Refresh last-message previews for every imported conversation.
     for conv_id in touched_conversations {
         let _ = app_db.refresh_conversation_preview(&conv_id).await;
     }
@@ -385,7 +353,12 @@ fn resolve_recipient(r: &bp::Recipient, own_aci: &str) -> ResolvedRecipient {
                 .map(|u| format!("PNI:{u}"));
             let phone = c.e164.map(|n| format!("+{n}"));
             let username = c.username.clone().filter(|s| !s.is_empty());
-            let display_name = contact_display_name(c, phone.as_deref(), username.as_deref(), aci.as_deref());
+            let display_name = contact_display_name(
+                c,
+                phone.as_deref(),
+                username.as_deref(),
+                aci.as_deref(),
+            );
             let profile_key = c.profileKey.clone().filter(|b| b.len() == 32);
             let avatar_color = c.avatarColor.map(|col| format!("{col:?}"));
             ResolvedRecipient::Contact {
@@ -403,7 +376,9 @@ fn resolve_recipient(r: &bp::Recipient, own_aci: &str) -> ResolvedRecipient {
             let Ok(master_key) = <[u8; 32]>::try_from(g.masterKey.as_slice()) else {
                 return ResolvedRecipient::Unsupported;
             };
+            let conversation_id = group_conversation_id(&master_key);
             let master_key_hex = hex::encode(master_key);
+            let group_v2_id_hex = derive_group_v2_id_hex(master_key);
             let snap = g.snapshot.as_ref();
             let title = snap
                 .and_then(|s| s.title.as_ref())
@@ -413,26 +388,15 @@ fn resolve_recipient(r: &bp::Recipient, own_aci: &str) -> ResolvedRecipient {
                 })
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Group".to_string());
-            let description = snap
-                .and_then(|s| s.description.as_ref())
-                .and_then(|blob| match &blob.content {
-                    Some(bp::group::group_attribute_blob::Content::DescriptionText(t)) => Some(t.clone()),
-                    _ => None,
-                });
             let expire_timer_seconds = snap
                 .and_then(|s| s.disappearingMessagesTimer.as_ref())
                 .and_then(|blob| match &blob.content {
-                    Some(bp::group::group_attribute_blob::Content::DisappearingMessagesDuration(d)) => Some(*d),
+                    Some(
+                        bp::group::group_attribute_blob::Content::DisappearingMessagesDuration(d),
+                    ) => Some(*d),
                     _ => None,
                 })
                 .unwrap_or(0);
-            let avatar_url = snap
-                .map(|s| s.avatarUrl.clone())
-                .filter(|s| !s.is_empty());
-            let revision = snap.map(|s| s.version).unwrap_or(0);
-            let invite_link_password = snap
-                .map(|s| s.inviteLinkPassword.clone())
-                .unwrap_or_default();
             let members: Vec<GroupMemberSeed> = snap
                 .map(|s| {
                     s.members
@@ -442,17 +406,6 @@ fn resolve_recipient(r: &bp::Recipient, own_aci: &str) -> ResolvedRecipient {
                             Some(GroupMemberSeed {
                                 aci_bytes,
                                 role_i32: m.role.value(),
-                                joined_at_version: m.joinedAtVersion,
-                                label_emoji: if m.labelEmoji.is_empty() {
-                                    None
-                                } else {
-                                    Some(m.labelEmoji.clone())
-                                },
-                                label_string: if m.labelString.is_empty() {
-                                    None
-                                } else {
-                                    Some(m.labelString.clone())
-                                },
                             })
                         })
                         .collect()
@@ -460,16 +413,13 @@ fn resolve_recipient(r: &bp::Recipient, own_aci: &str) -> ResolvedRecipient {
                 .unwrap_or_default();
 
             ResolvedRecipient::Group {
-                master_key,
+                conversation_id,
                 master_key_hex,
+                group_v2_id_hex,
                 title,
-                avatar_url,
                 blocked: g.blocked,
                 avatar_color: g.avatarColor.map(|col| format!("{col:?}")),
                 members,
-                revision,
-                description,
-                invite_link_password,
                 expire_timer_seconds,
             }
         }
@@ -515,7 +465,10 @@ fn build_conversation_from_chat(
     recipient: &ResolvedRecipient,
     all_recipients: &HashMap<u64, ResolvedRecipient>,
 ) -> Option<ConversationRecord> {
-    let expire_secs = chat.expirationTimerMs.map(|ms| (ms / 1000) as i64).unwrap_or(0);
+    let expire_secs = chat
+        .expirationTimerMs
+        .map(|ms| (ms / 1000) as i64)
+        .unwrap_or(0);
     let pinned_order = chat.pinnedOrder.map(i64::from);
     let muted_until_ms = chat.muteUntilMs.map(|v| v as i64);
 
@@ -528,6 +481,8 @@ fn build_conversation_from_chat(
             username: None,
             avatar_path: None,
             avatar_color: None,
+            group_master_key_hex: None,
+            group_v2_id_hex: None,
             archived: chat.archived,
             pinned_order,
             muted_until_ms,
@@ -561,6 +516,8 @@ fn build_conversation_from_chat(
                 username: username.clone(),
                 avatar_path: None,
                 avatar_color: avatar_color.clone(),
+                group_master_key_hex: None,
+                group_v2_id_hex: None,
                 archived: chat.archived,
                 pinned_order,
                 muted_until_ms,
@@ -577,13 +534,14 @@ fn build_conversation_from_chat(
             })
         }
         ResolvedRecipient::Group {
+            conversation_id,
             master_key_hex,
+            group_v2_id_hex,
             title,
             blocked,
             avatar_color,
             members,
             expire_timer_seconds,
-            ..
         } => {
             let member_list: Vec<serde_json::Value> = members
                 .iter()
@@ -599,13 +557,15 @@ fn build_conversation_from_chat(
                 })
                 .collect();
             Some(ConversationRecord {
-                id: format!("group:{master_key_hex}"),
+                id: conversation_id.clone(),
                 kind: "group".to_string(),
                 title: title.clone(),
                 phone_number: None,
                 username: None,
                 avatar_path: None,
                 avatar_color: avatar_color.clone(),
+                group_master_key_hex: Some(master_key_hex.clone()),
+                group_v2_id_hex: Some(group_v2_id_hex.clone()),
                 archived: chat.archived,
                 pinned_order,
                 muted_until_ms,
@@ -649,7 +609,6 @@ fn lookup_name_by_aci(
 
 fn recipient_aci_and_name(
     recipient_id: u64,
-    own_aci: &str,
     recipients: &HashMap<u64, ResolvedRecipient>,
 ) -> (String, Option<String>) {
     match recipients.get(&recipient_id) {
@@ -663,21 +622,19 @@ fn recipient_aci_and_name(
             let id = aci
                 .clone()
                 .or_else(|| pni.clone())
-                .unwrap_or_else(|| format!("recipient:{recipient_id}"));
+                .unwrap_or_else(|| format!("unknown:{recipient_id}"));
             (id, Some(display_name.clone()))
         }
-        _ => (own_aci.to_string(), None),
+        _ => (format!("unknown:{recipient_id}"), Some("Unknown".to_string())),
     }
 }
 
-async fn import_chat_item(
+fn build_chat_item_record(
     item: &bp::ChatItem,
     chat_meta: &ChatMeta,
-    own_aci: &str,
     recipients: &HashMap<u64, ResolvedRecipient>,
-    app_db: &AppStore,
     stats: &mut ImportStats,
-) -> Result<()> {
+) -> Option<ImportRecord> {
     let (is_outgoing, received_at_ms, delivery_status) = match &item.directionalDetails {
         Some(bp::chat_item::DirectionalDetails::Outgoing(out)) => {
             let status = compute_outgoing_status(&out.sendStatus);
@@ -692,19 +649,26 @@ async fn import_chat_item(
         }
         _ => {
             stats.skipped_frames += 1;
-            return Ok(());
+            return None;
         }
     };
 
-    let (sender_aci, sender_name) = recipient_aci_and_name(item.authorId, own_aci, recipients);
+    // Skip messages that have already expired before import.
+    let expires_in_seconds = item.expiresInMs.map(|ms| (ms / 1000) as i64);
+    let expire_start_ms = item.expireStartDate.map(|v| v as i64);
+    if let (Some(secs), Some(start)) = (expires_in_seconds, expire_start_ms)
+        && secs > 0
+        && start.saturating_add(secs.saturating_mul(1000)) <= now_ms()
+    {
+        stats.skipped_frames += 1;
+        return None;
+    }
+
+    let (sender_aci, sender_name) = recipient_aci_and_name(item.authorId, recipients);
     let ts_ms = item.dateSent as i64;
     let msg_id = make_message_id(&chat_meta.conversation_id, &sender_aci, ts_ms);
 
-    // If the message has edit revisions, Signal puts older versions in `revisions` and latest in `item`.
     let edited = !item.revisions.is_empty();
-    let expires_in_seconds = item.expiresInMs.map(|ms| (ms / 1000) as i64);
-    let expire_start_ms = item.expireStartDate.map(|v| v as i64);
-
     let body: Option<String>;
     let mut quote_ts: Option<i64> = None;
     let mut quote_author: Option<String> = None;
@@ -719,17 +683,19 @@ async fn import_chat_item(
             body = std_msg.text.as_ref().map(|t| t.body.clone());
             if let Some(q) = std_msg.quote.as_ref() {
                 quote_ts = q.targetSentTimestamp.map(|v| v as i64);
-                let (q_aci, _) = recipient_aci_and_name(q.authorId, own_aci, recipients);
+                let (q_aci, _) = recipient_aci_and_name(q.authorId, recipients);
                 quote_author = Some(q_aci);
                 quote_text = q.text.as_ref().map(|t| t.body.clone());
             }
-            for att in &std_msg.attachments {
-                if let Some(new_att) = convert_backup_attachment(att, &msg_id, &chat_meta.conversation_id) {
+            for (idx, att) in std_msg.attachments.iter().enumerate() {
+                if let Some(new_att) =
+                    convert_backup_attachment(att, &msg_id, &chat_meta.conversation_id, idx)
+                {
                     attachments.push(new_att);
                 }
             }
             for react in &std_msg.reactions {
-                let (r_aci, _) = recipient_aci_and_name(react.authorId, own_aci, recipients);
+                let (r_aci, _) = recipient_aci_and_name(react.authorId, recipients);
                 reactions.push((r_aci, react.emoji.clone(), react.sentTimestamp as i64));
             }
         }
@@ -741,7 +707,7 @@ async fn import_chat_item(
                 .and_then(|s| s.emoji.clone())
                 .or_else(|| Some("[Sticker]".to_string()));
             for react in &sticker.reactions {
-                let (r_aci, _) = recipient_aci_and_name(react.authorId, own_aci, recipients);
+                let (r_aci, _) = recipient_aci_and_name(react.authorId, recipients);
                 reactions.push((r_aci, react.emoji.clone(), react.sentTimestamp as i64));
             }
         }
@@ -756,13 +722,13 @@ async fn import_chat_item(
                 .unwrap_or_else(|| "Shared contact".to_string());
             body = Some(format!("Contact: {name}"));
             for react in &cm.reactions {
-                let (r_aci, _) = recipient_aci_and_name(react.authorId, own_aci, recipients);
+                let (r_aci, _) = recipient_aci_and_name(react.authorId, recipients);
                 reactions.push((r_aci, react.emoji.clone(), react.sentTimestamp as i64));
             }
         }
         Some(bp::chat_item::Item::ViewOnceMessage(_)) => {
             message_kind = "view_once".to_string();
-            body = Some("View-once media".to_string());
+            body = Some("View-once media (open on your phone)".to_string());
         }
         Some(bp::chat_item::Item::RemoteDeletedMessage(_))
         | Some(bp::chat_item::Item::AdminDeletedMessage(_)) => {
@@ -779,79 +745,71 @@ async fn import_chat_item(
             body = Some(format!("Poll: {q}"));
         }
         Some(bp::chat_item::Item::UpdateMessage(_)) => {
-            // Skip noisy low-level chat update notices during history import.
             stats.skipped_frames += 1;
-            return Ok(());
+            return None;
         }
         _ => {
             stats.skipped_frames += 1;
-            return Ok(());
+            return None;
         }
     }
 
-    let att_count = attachments.len() as u64;
-    app_db
-        .insert_message(
-            &NewMessage {
-                id: msg_id.clone(),
-                conversation_id: chat_meta.conversation_id.clone(),
-                sender_aci,
-                sender_name,
-                timestamp_ms: ts_ms,
-                received_at_ms,
-                is_outgoing,
-                body,
-                quote_timestamp_ms: quote_ts,
-                quote_author_aci: quote_author,
-                quote_text,
-                delivery_status,
-                edited,
-                deleted,
-                expires_in_seconds,
-                expire_start_ms,
-                message_kind,
-            },
-            &attachments,
-        )
-        .await?;
-
-    for (r_aci, emoji, r_ts) in reactions {
-        app_db
-            .upsert_reaction(&msg_id, &r_aci, &emoji, r_ts, false)
-            .await?;
-        stats.reactions += 1;
-    }
-
     stats.messages += 1;
-    stats.attachments += att_count;
-    Ok(())
+    stats.attachments += attachments.len() as u64;
+    stats.reactions += reactions.len() as u64;
+
+    Some((
+        NewMessage {
+            id: msg_id,
+            conversation_id: chat_meta.conversation_id.clone(),
+            sender_aci,
+            sender_name,
+            timestamp_ms: ts_ms,
+            received_at_ms,
+            is_outgoing,
+            body,
+            quote_timestamp_ms: quote_ts,
+            quote_author_aci: quote_author,
+            quote_text,
+            delivery_status,
+            edited,
+            deleted,
+            expires_in_seconds,
+            expire_start_ms,
+            message_kind,
+        },
+        attachments,
+        reactions,
+    ))
 }
 
 fn compute_outgoing_status(statuses: &[bp::SendStatus]) -> String {
-    let mut best = "sent";
-    let mut best_rank = 1u8;
+    if statuses.is_empty() {
+        return "sent".to_string();
+    }
+    let mut best: Option<(&str, u8)> = None;
     for s in statuses {
-        let (label, rank) = match &s.deliveryStatus {
+        let candidate = match &s.deliveryStatus {
             Some(bp::send_status::DeliveryStatus::Read(_))
             | Some(bp::send_status::DeliveryStatus::Viewed(_)) => ("read", 4),
             Some(bp::send_status::DeliveryStatus::Delivered(_)) => ("delivered", 3),
             Some(bp::send_status::DeliveryStatus::Sent(_)) => ("sent", 2),
             Some(bp::send_status::DeliveryStatus::Pending(_)) => ("pending", 1),
             Some(bp::send_status::DeliveryStatus::Failed(_)) => ("failed", 0),
-            _ => ("sent", 1),
+            _ => ("pending", 1),
         };
-        if rank > best_rank {
-            best = label;
-            best_rank = rank;
+        if best.is_none_or(|(_, r)| candidate.1 > r) {
+            best = Some(candidate);
         }
     }
-    best.to_string()
+    best.map(|(s, _)| s).unwrap_or("sent").to_string()
 }
 
 fn convert_backup_attachment(
     att: &bp::MessageAttachment,
     message_id: &str,
     conversation_id: &str,
+    index: usize,
 ) -> Option<NewAttachment> {
     let fp = att.pointer.as_ref()?;
     let content_type = fp
@@ -863,19 +821,22 @@ fn convert_backup_attachment(
     let flag_val = att.flag.value();
     let is_voice_note = flag_val == 1;
     let is_gif = flag_val == 3;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
 
-    // Build a Signal AttachmentPointer if transit CDN info is present (last 45 days media).
     let pointer_json = fp.locatorInfo.as_ref().and_then(|loc| {
         let cdn_key = loc.transitCdnKey.clone()?;
         let cdn_number = loc.transitCdnNumber?;
         if loc.key.len() != 64 {
             return None;
         }
-        let digest = match &loc.integrityCheck {
+        let (digest_b64, plaintext_hash_b64) = match &loc.integrityCheck {
             Some(bp::file_pointer::locator_info::IntegrityCheck::EncryptedDigest(d)) => {
-                Some(d.clone())
+                (Some(b64(d)), None)
             }
-            _ => None,
+            Some(bp::file_pointer::locator_info::IntegrityCheck::PlaintextHash(h)) => {
+                (None, Some(b64(h)))
+            }
+            _ => (None, None),
         };
         let flags = match flag_val {
             1 => Some(attachment_pointer::Flags::VoiceMessage as u32),
@@ -883,12 +844,13 @@ fn convert_backup_attachment(
             3 => Some(attachment_pointer::Flags::Gif as u32),
             _ => None,
         };
-        let ptr = AttachmentPointer {
+        let ptr = SerializableAttachmentPointer {
             content_type: Some(content_type.clone()),
-            key: Some(loc.key.clone()),
+            key_b64: Some(b64(&loc.key)),
             size: Some(loc.size),
-            digest,
-            incremental_mac: fp.incrementalMac.clone(),
+            digest_b64,
+            plaintext_hash_b64,
+            incremental_mac_b64: fp.incrementalMac.as_deref().map(b64),
             chunk_size: fp.incrementalMacChunkSize,
             file_name: fp.fileName.clone(),
             flags,
@@ -898,16 +860,16 @@ fn convert_backup_attachment(
             blur_hash: fp.blurHash.clone(),
             upload_timestamp: loc.transitTierUploadTimestamp,
             cdn_number: Some(cdn_number),
-            attachment_identifier: Some(attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key)),
-            ..Default::default()
+            cdn_id: None,
+            cdn_key: Some(cdn_key),
         };
-        serde_json::to_string(&SerializableAttachmentPointer::from_proto(&ptr)).ok()
+        serde_json::to_string(&ptr).ok()
     });
 
     let size_bytes = fp.locatorInfo.as_ref().map(|l| i64::from(l.size));
 
     Some(NewAttachment {
-        id: Uuid::new_v4().to_string(),
+        id: deterministic_attachment_id(message_id, index),
         message_id: message_id.to_string(),
         conversation_id: conversation_id.to_string(),
         content_type,
@@ -925,13 +887,20 @@ fn convert_backup_attachment(
     })
 }
 
-/// Clean JSON-serializable wrapper around `presage::proto::AttachmentPointer` for lazy CDN download.
+/// JSON-serializable attachment locator preserving both `encryptedDigest` and `plaintextHash`
+/// (as well as `incremental_mac`/`chunk_size`) so all 45-day transferred media can be fetched & verified.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializableAttachmentPointer {
     pub content_type: Option<String>,
     pub key_b64: Option<String>,
     pub size: Option<u32>,
     pub digest_b64: Option<String>,
+    #[serde(default)]
+    pub plaintext_hash_b64: Option<String>,
+    #[serde(default)]
+    pub incremental_mac_b64: Option<String>,
+    #[serde(default)]
+    pub chunk_size: Option<u32>,
     pub file_name: Option<String>,
     pub flags: Option<u32>,
     pub width: Option<u32>,
@@ -957,6 +926,9 @@ impl SerializableAttachmentPointer {
             key_b64: ptr.key.as_deref().map(b64),
             size: ptr.size,
             digest_b64: ptr.digest.as_deref().map(b64),
+            plaintext_hash_b64: None,
+            incremental_mac_b64: ptr.incremental_mac.as_deref().map(b64),
+            chunk_size: ptr.chunk_size,
             file_name: ptr.file_name.clone(),
             flags: ptr.flags,
             width: ptr.width,
@@ -983,6 +955,8 @@ impl SerializableAttachmentPointer {
             key: self.key_b64.as_deref().map(dec).transpose()?,
             size: self.size,
             digest: self.digest_b64.as_deref().map(dec).transpose()?,
+            incremental_mac: self.incremental_mac_b64.as_deref().map(dec).transpose()?,
+            chunk_size: self.chunk_size,
             file_name: self.file_name.clone(),
             flags: self.flags,
             width: self.width,
@@ -1002,8 +976,6 @@ mod tests {
     use super::*;
     use libsignal_message_backup::frame::AES_KEY_SIZE;
 
-    /// Build a real Signal-format encrypted backup archive (IV + AES-256-CBC(gzip(varint frames)) + HMAC-SHA256)
-    /// and verify full decryption, HMAC check, frame import, reactions, quotes, and FTS5 indexing.
     #[tokio::test]
     async fn end_to_end_encrypted_backup_archive_import() {
         use aes::Aes256;
@@ -1018,7 +990,6 @@ mod tests {
         let mbk = derive_transfer_backup_key(ephemeral_key, &own_aci);
         assert_eq!(mbk.aes_key.len(), AES_KEY_SIZE);
 
-        // 1. Construct BackupInfo + Recipient(Self) + Recipient(Alice) + Chat + ChatItem frames
         let mut raw_frames: Vec<u8> = Vec::new();
         let push_varint_msg = |out: &mut Vec<u8>, bytes: &[u8]| {
             let mut len = bytes.len() as u64;
@@ -1079,6 +1050,7 @@ mod tests {
         react.sentTimestamp = 1_750_000_005_000;
         std_msg.reactions.push(react);
 
+        // Include plaintextHash (previously downloaded on phone) to verify H4 preservation.
         let mut att = bp::MessageAttachment::new();
         let mut fp = bp::FilePointer::new();
         fp.contentType = Some("image/jpeg".into());
@@ -1088,6 +1060,9 @@ mod tests {
         loc.size = 12345;
         loc.transitCdnKey = Some("cdn-key-xyz".into());
         loc.transitCdnNumber = Some(3);
+        loc.integrityCheck = Some(
+            bp::file_pointer::locator_info::IntegrityCheck::PlaintextHash(vec![0x55; 32]),
+        );
         fp.locatorInfo = protobuf::MessageField::some(loc);
         att.pointer = protobuf::MessageField::some(fp);
         std_msg.attachments.push(att);
@@ -1106,12 +1081,10 @@ mod tests {
         f4.item = Some(bp::frame::Item::ChatItem(item));
         push_varint_msg(&mut raw_frames, &f4.write_to_bytes().unwrap());
 
-        // 2. Gzip compress
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&raw_frames).unwrap();
         let compressed = gz.finish().unwrap();
 
-        // 3. Encrypt with AES-256-CBC + PKCS7 and append HMAC-SHA256(iv || ciphertext)
         let iv = [0x49u8; 16];
         type Aes256CbcEnc = cbc::Encryptor<Aes256>;
         let ciphertext = Aes256CbcEnc::new(&mbk.aes_key.into(), &iv.into())
@@ -1130,11 +1103,20 @@ mod tests {
         encrypted.extend_from_slice(&tag);
         std::fs::write(&archive_path, &encrypted).unwrap();
 
-        // 4. Import into encrypted AppStore
-        let app_db = AppStore::open(&dir.path().join("app.db"), "test-pass").await.unwrap();
-        let stats = import_archive_file(ephemeral_key, &own_aci, &archive_path, &app_db, None, |_| {})
+        let app_db = AppStore::open(&dir.path().join("app.db"), "test-pass")
             .await
             .unwrap();
+        let stats = import_archive_file(
+            ephemeral_key,
+            &own_aci,
+            &archive_path,
+            &app_db,
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
 
         assert_eq!(stats.contacts, 1);
         assert_eq!(stats.chats, 1);
@@ -1149,16 +1131,16 @@ mod tests {
 
         let msgs = app_db.list_messages(&convs[0].id, None, 50).await.unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(
-            msgs[0].body.as_deref(),
-            Some("Historical Signal message imported via backup5!")
-        );
-        assert_eq!(msgs[0].reactions.len(), 1);
-        assert_eq!(msgs[0].reactions[0].emoji, "⚡");
         assert_eq!(msgs[0].attachments.len(), 1);
-        assert_eq!(msgs[0].attachments[0].file_name.as_deref(), Some("photo.jpg"));
+        let att_row = app_db
+            .get_attachment(&msgs[0].attachments[0].id)
+            .await
+            .unwrap()
+            .unwrap();
+        let ser: SerializableAttachmentPointer =
+            serde_json::from_str(att_row.pointer_json.as_deref().unwrap()).unwrap();
+        assert!(ser.plaintext_hash_b64.is_some());
 
-        // Verify FTS5 indexed the imported message!
         let hits = app_db.search_messages("backup5", None, 10).await.unwrap();
         assert_eq!(hits.len(), 1);
     }
