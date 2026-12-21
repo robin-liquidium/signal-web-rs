@@ -30,6 +30,7 @@
 
   let stopWs: (() => void) | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let selectSeq = 0;
 
   function showToast(msg: string, error = false) {
     toast = { msg, error };
@@ -190,13 +191,26 @@
 
   async function selectConversation(id: string) {
     activeId = id;
+    const seq = ++selectSeq;
     try {
       const res = await api.listMessages(id, undefined, 60);
-      messagesByConv = { ...messagesByConv, [id]: res.messages };
+      if (seq !== selectSeq) return;
+      // Preserve any live WebSocket messages that arrived after the newest fetched message.
+      const existing = messagesByConv[id] ?? [];
+      const fetchedIds = new Set(res.messages.map((m) => m.id));
+      const latestFetchedTs = res.messages.at(-1)?.timestamp_ms ?? 0;
+      const liveNewer = existing.filter(
+        (m) => !fetchedIds.has(m.id) && m.timestamp_ms > latestFetchedTs
+      );
+      const merged =
+        liveNewer.length > 0
+          ? [...res.messages, ...liveNewer].sort((a, b) => a.timestamp_ms - b.timestamp_ms)
+          : res.messages;
+      messagesByConv = { ...messagesByConv, [id]: merged };
       hasMoreByConv = { ...hasMoreByConv, [id]: res.has_more };
       const conv = conversations.find((c) => c.id === id);
       if (conv && conv.unread_count > 0) {
-        const unreadIncoming = res.messages.filter((m) => !m.is_outgoing).slice(-10);
+        const unreadIncoming = merged.filter((m) => !m.is_outgoing).slice(-10);
         const lastSender = unreadIncoming.at(-1)?.sender_aci;
         const tsList = unreadIncoming
           .filter((m) => m.sender_aci === lastSender)
@@ -205,6 +219,7 @@
         upsertConv({ ...conv, unread_count: 0, marked_unread: false });
       }
     } catch (err) {
+      if (seq !== selectSeq) return;
       showToast(err instanceof Error ? err.message : 'Failed to load messages', true);
     }
   }
@@ -309,6 +324,7 @@
       {#if activeConv}
         <ChatView
           conversation={activeConv}
+          ownAci={status.aci}
           messages={messagesByConv[activeConv.id] ?? []}
           hasMore={hasMoreByConv[activeConv.id] ?? false}
           {loadingOlder}

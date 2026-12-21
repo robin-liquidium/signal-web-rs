@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { api } from '../api';
   import { formatDayLabel, sameCalendarDay } from '../format';
   import type { ChatMessage, Conversation } from '../types';
@@ -8,6 +8,7 @@
 
   interface Props {
     conversation: Conversation;
+    ownAci: string | null;
     messages: ChatMessage[];
     hasMore: boolean;
     loadingOlder: boolean;
@@ -20,6 +21,7 @@
   }
   let {
     conversation,
+    ownAci,
     messages,
     hasMore,
     loadingOlder,
@@ -40,12 +42,17 @@
   let dragOver = $state(false);
   let lightbox = $state<{ url: string; alt: string } | null>(null);
   let openPopover = $state<{ id: string; kind: 'react' | 'more' } | null>(null);
+  let highlightedMsgId = $state<string | null>(null);
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
   let lastConvId = '';
   let lastMsgCount = 0;
+  let lastFirstId: string | null = null;
+  let lastLastId: string | null = null;
+  let pendingScroll: { mode: 'bottom' } | { mode: 'preserve'; prevHeight: number; prevTop: number } | null = null;
   let typingSentAt = 0;
 
   const GROUP_WINDOW_MS = 3 * 60 * 1000;
@@ -65,34 +72,88 @@
     textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 140)}px`;
   }
 
-  $effect(() => {
-    const convChanged = conversation.id !== lastConvId;
-    const addedAtEnd = messages.length > lastMsgCount;
+  $effect.pre(() => {
+    const convId = conversation.id;
+    const count = messages.length;
+    const firstId = messages[0]?.id ?? null;
+    const lastId = messages.at(-1)?.id ?? null;
+    const lastMsg = messages.at(-1);
+
+    const convChanged = convId !== lastConvId;
     const prevId = lastConvId;
-    lastConvId = conversation.id;
-    lastMsgCount = messages.length;
+    const prevCount = lastMsgCount;
+    const prevFirst = lastFirstId;
+    const prevLast = lastLastId;
+
+    lastConvId = convId;
+    lastMsgCount = count;
+    lastFirstId = firstId;
+    lastLastId = lastId;
 
     if (convChanged) {
-      if (prevId) {
-        draftsByConv = { ...draftsByConv, [prevId]: draft };
-      }
-      draft = draftsByConv[conversation.id] ?? '';
-      replyTo = null;
-      editing = null;
-      stagedFiles = [];
-      openPopover = null;
-      tick().then(() => {
-        resizeTextarea();
-        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+      untrack(() => {
+        if (prevId) {
+          draftsByConv = { ...draftsByConv, [prevId]: draft };
+        }
+        draft = draftsByConv[convId] ?? '';
+        replyTo = null;
+        editing = null;
+        stagedFiles = [];
+        openPopover = null;
+        highlightedMsgId = null;
+        if (highlightTimer) {
+          clearTimeout(highlightTimer);
+          highlightTimer = null;
+        }
       });
-    } else if (addedAtEnd && scrollEl) {
+      pendingScroll = { mode: 'bottom' };
+      return;
+    }
+
+    if (prevCount === 0 && count > 0) {
+      // Initial message batch arrived for the active conversation.
+      pendingScroll = { mode: 'bottom' };
+    } else if (
+      scrollEl &&
+      prevCount > 0 &&
+      count > prevCount &&
+      firstId !== prevFirst &&
+      lastId === prevLast
+    ) {
+      // Older messages were prepended at the top: keep current viewport anchored.
+      pendingScroll = {
+        mode: 'preserve',
+        prevHeight: scrollEl.scrollHeight,
+        prevTop: scrollEl.scrollTop,
+      };
+    } else if (scrollEl && count > prevCount && lastId !== prevLast) {
+      // New message(s) appended at the bottom: check near-bottom BEFORE DOM grows.
       const nearBottom =
         scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 180;
-      if (nearBottom) {
-        tick().then(() => {
-          if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
-        });
+      if (nearBottom || lastMsg?.is_outgoing) {
+        pendingScroll = { mode: 'bottom' };
       }
+    }
+  });
+
+  $effect(() => {
+    // Depend on conversation and message list length/endpoints so this runs right after DOM updates.
+    void conversation.id;
+    void messages.length;
+    void messages[0]?.id;
+    void messages.at(-1)?.id;
+
+    resizeTextarea();
+
+    const action = pendingScroll;
+    pendingScroll = null;
+    if (!scrollEl || !action) return;
+
+    if (action.mode === 'bottom') {
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+    } else if (action.mode === 'preserve') {
+      const delta = scrollEl.scrollHeight - action.prevHeight;
+      scrollEl.scrollTop = action.prevTop + delta;
     }
   });
 
@@ -139,7 +200,7 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       submit();
       return;
@@ -166,11 +227,31 @@
     }
   }
 
-  async function handleReact(msg: ChatMessage, emoji: string) {
+  async function handleReact(msg: ChatMessage, emoji: string, remove: boolean) {
     try {
-      await api.react(conversation.id, msg.sender_aci, msg.timestamp_ms, emoji, false);
+      await api.react(conversation.id, msg.sender_aci, msg.timestamp_ms, emoji, remove);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Reaction failed', true);
+    }
+  }
+
+  function jumpToQuote(timestampMs: number, authorAci: string | null) {
+    const target =
+      messages.find(
+        (m) => m.timestamp_ms === timestampMs && (!authorAci || m.sender_aci === authorAci)
+      ) ?? messages.find((m) => m.timestamp_ms === timestampMs);
+    if (!target || !scrollEl) {
+      onToast('Original message is older than loaded history');
+      return;
+    }
+    const el = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(target.id)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      highlightedMsgId = target.id;
+      if (highlightTimer) clearTimeout(highlightTimer);
+      highlightTimer = setTimeout(() => {
+        highlightedMsgId = null;
+      }, 1600);
     }
   }
 
@@ -213,6 +294,10 @@
     }
   }
 
+  onDestroy(() => {
+    if (highlightTimer) clearTimeout(highlightTimer);
+  });
+
   let canSend = $derived(!sending && (Boolean(draft.trim()) || stagedFiles.length > 0));
 </script>
 
@@ -224,6 +309,13 @@
     if (e.key === 'Escape') {
       if (lightbox) lightbox = null;
       else if (openPopover) openPopover = null;
+      else if (editing) {
+        editing = null;
+        draft = '';
+        tick().then(resizeTextarea);
+      } else if (replyTo) {
+        replyTo = null;
+      }
     }
   }}
 />
@@ -236,7 +328,11 @@
     e.preventDefault();
     dragOver = true;
   }}
-  ondragleave={() => (dragOver = false)}
+  ondragleave={(e) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      dragOver = false;
+    }
+  }}
   ondrop={onDrop}
 >
   <header class="chat-head">
@@ -320,9 +416,12 @@
       {/if}
       <MessageBubble
         message={msg}
+        {ownAci}
         isGroup={conversation.kind === 'group'}
         groupedTop={canGroup(prev, msg)}
         groupedBottom={canGroup(msg, next)}
+        popoverBelow={i < 2}
+        highlighted={highlightedMsgId === msg.id}
         activePopover={openPopover?.id === msg.id ? openPopover.kind : null}
         onTogglePopover={(kind) => {
           openPopover = kind ? { id: msg.id, kind } : null;
@@ -345,6 +444,7 @@
         onReact={handleReact}
         onCopy={handleCopy}
         onOpenImage={(url, alt) => (lightbox = { url, alt })}
+        onJumpToQuote={jumpToQuote}
       />
     {/each}
   </div>

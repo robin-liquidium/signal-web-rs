@@ -27,6 +27,7 @@
   let searchHits = $state<SearchHit[]>([]);
   let searching = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
 
   let filtered = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -43,20 +44,24 @@
 
   function onQueryInput() {
     if (searchTimer) clearTimeout(searchTimer);
+    const seq = ++searchSeq;
     const trimmed = query.trim();
     if (trimmed.length < 2) {
       searchHits = [];
+      searching = false;
       return;
     }
     searchTimer = setTimeout(async () => {
       searching = true;
       try {
         const res = await api.search(trimmed);
+        if (seq !== searchSeq) return;
         searchHits = res.results;
       } catch {
+        if (seq !== searchSeq) return;
         searchHits = [];
       } finally {
-        searching = false;
+        if (seq === searchSeq) searching = false;
       }
     }, 220);
   }
