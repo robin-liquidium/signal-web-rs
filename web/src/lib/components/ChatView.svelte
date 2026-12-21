@@ -306,7 +306,7 @@
     if (openPopover) openPopover = null;
   }}
   onkeydown={(e) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.isComposing) {
       if (lightbox) lightbox = null;
       else if (openPopover) openPopover = null;
       else if (editing) {

@@ -119,3 +119,40 @@ test('does not match domain inside non-http schemes or invalid email TLDs', () =
     assert.deepEqual(linkifyText(input), [{ text: input }], `unexpected link in: ${input}`);
   }
 });
+
+test('preserves apostrophes in URLs/emails and query parameters in mailto links', () => {
+  assert.deepEqual(linkifyText("Read https://en.wikipedia.org/wiki/O'Brien today"), [
+    { text: 'Read ' },
+    {
+      text: "https://en.wikipedia.org/wiki/O'Brien",
+      href: "https://en.wikipedia.org/wiki/O'Brien",
+    },
+    { text: ' today' },
+  ]);
+
+  assert.deepEqual(linkifyText("Quoted 'https://en.wikipedia.org/wiki/O'Brien' works"), [
+    { text: "Quoted '" },
+    {
+      text: "https://en.wikipedia.org/wiki/O'Brien",
+      href: "https://en.wikipedia.org/wiki/O'Brien",
+    },
+    { text: "' works" },
+  ]);
+
+  assert.deepEqual(linkifyText("Contact o'connor@example.org or 'alice@example.org'."), [
+    { text: 'Contact ' },
+    { text: "o'connor@example.org", href: "mailto:o'connor@example.org" },
+    { text: " or '" },
+    { text: 'alice@example.org', href: 'mailto:alice@example.org' },
+    { text: "'." },
+  ]);
+
+  assert.deepEqual(linkifyText('Mail mailto:alice@example.com?subject=Hello%20World!'), [
+    { text: 'Mail ' },
+    {
+      text: 'mailto:alice@example.com?subject=Hello%20World',
+      href: 'mailto:alice@example.com?subject=Hello%20World',
+    },
+    { text: '!' },
+  ]);
+});

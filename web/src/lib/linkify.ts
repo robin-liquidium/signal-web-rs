@@ -93,13 +93,13 @@ const PATH_REQUIRED_TLDS = new Set([
 ]);
 
 // Linear-time candidate matcher:
-// 1. Explicit http(s):// URLs
-// 2. Explicit mailto: URLs
+// 1. Explicit http(s):// URLs (allows internal apostrophes like Wikipedia's /O'Brien)
+// 2. Explicit mailto: URLs (with optional ?subject=... query params)
 // 3. www.<domain> URLs
-// 4. Plain email addresses (local@domain.tld)
+// 4. Plain email addresses (local@domain.tld, supporting RFC 5322 apostrophe in local part)
 // 5. Bare domains with optional port and path/query/hash
 const CANDIDATE_RE =
-  /(https?:\/\/[^\s<>"'`]+)|(mailto:[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+)|(www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#:][^\s<>"'`]*)?)|([a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"'`]*)?)/gi;
+  /(https?:\/\/[^\s<>"`]+)|(mailto:[a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\?[^\s<>"`]+)?)|(www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#:][^\s<>"`]*)?)|([a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"`]*)?)/gi;
 
 const TRAILING_PUNCT_RE = /[.,;:!?'"”’»›…]+$/;
 
@@ -137,6 +137,10 @@ function trimTrailingPunctuation(raw: string): string {
 function hasValidLeftBoundary(text: string, index: number): boolean {
   if (index === 0) return true;
   const prev = text[index - 1];
+  // An apostrophe preceded by a word character is inside a name/word (e.g. o'connor), not an opening quote.
+  if (prev === "'" && index >= 2 && /[a-z0-9]/i.test(text[index - 2])) {
+    return false;
+  }
   // Never start a link mid-word, mid-path, mid-email, or right after a dot/underscore.
   return /[\s([{"'«“‘<—–]/.test(prev);
 }
@@ -260,8 +264,8 @@ export function linkifyText(text: string): TextSegment[] {
     if (isHttp) {
       href = toSafeHref(trimmed);
     } else if (isMailto) {
-      const addr = trimmed.slice('mailto:'.length);
-      if (isValidEmail(addr)) {
+      const addrPart = trimmed.slice('mailto:'.length).split('?', 1)[0];
+      if (isValidEmail(addrPart)) {
         href = toSafeHref(trimmed);
       }
     } else if (isWww) {

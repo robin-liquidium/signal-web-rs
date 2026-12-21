@@ -96,8 +96,7 @@
     return INLINE_VIDEO_TYPES.has(baseMime(att.content_type));
   }
   function isInlineAudio(att: Attachment) {
-    const mime = baseMime(att.content_type);
-    return INLINE_AUDIO_TYPES.has(mime) || (att.is_voice_note && mime.startsWith('audio/'));
+    return INLINE_AUDIO_TYPES.has(baseMime(att.content_type));
   }
   function attUrl(att: Attachment) {
     return `/api/attachments/${encodeURIComponent(att.id)}`;
@@ -654,7 +653,6 @@
     line-height: 1.35;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    opacity: 0.94;
   }
   .img-btn {
     border: none;
