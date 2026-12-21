@@ -85,12 +85,17 @@ test('handles scheme URLs immediately following a colon or quote', () => {
 });
 
 test('handles localhost, IPv4, IPv6, intranet ports, uppercase schemes, IDN, and markdown-wrapped links', () => {
-  assert.deepEqual(linkifyText('Local http://localhost:8080/health and http://bmax:8192/'), [
-    { text: 'Local ' },
-    { text: 'http://localhost:8080/health', href: 'http://localhost:8080/health' },
-    { text: ' and ' },
-    { text: 'http://bmax:8192/', href: 'http://bmax:8192/' },
-  ]);
+  assert.deepEqual(
+    linkifyText('Local http://localhost:8080/health, http://bmax:80/, and https://bmax:443/app'),
+    [
+      { text: 'Local ' },
+      { text: 'http://localhost:8080/health', href: 'http://localhost:8080/health' },
+      { text: ', ' },
+      { text: 'http://bmax:80/', href: 'http://bmax/' },
+      { text: ', and ' },
+      { text: 'https://bmax:443/app', href: 'https://bmax/app' },
+    ]
+  );
 
   assert.deepEqual(linkifyText('IPv6 http://[::1]:8080/test and [docs](https://example.com/a)'), [
     { text: 'IPv6 ' },
@@ -175,6 +180,16 @@ test('handles very long non-link tokens in linear time', () => {
   for (const input of adversarialInputs) {
     assert.deepEqual(linkifyText(input), [{ text: input }]);
   }
+  const suffixBang = `https://example.com/a${'!'.repeat(50_000)})`;
+  assert.deepEqual(linkifyText(suffixBang), [
+    { text: 'https://example.com/a', href: 'https://example.com/a' },
+    { text: `${'!'.repeat(50_000)})` },
+  ]);
+  const suffixParen = `https://example.com/a${')'.repeat(50_000)}`;
+  assert.deepEqual(linkifyText(suffixParen), [
+    { text: 'https://example.com/a', href: 'https://example.com/a' },
+    { text: ')'.repeat(50_000) },
+  ]);
   const elapsedMs = performance.now() - start;
   assert.ok(elapsedMs < 250, `expected linear-time scan (<250ms), took ${elapsedMs.toFixed(1)}ms`);
 });

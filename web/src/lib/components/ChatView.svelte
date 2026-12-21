@@ -236,10 +236,9 @@
   }
 
   function jumpToQuote(timestampMs: number, authorAci: string | null) {
-    const target =
-      messages.find(
-        (m) => m.timestamp_ms === timestampMs && (!authorAci || m.sender_aci === authorAci)
-      ) ?? messages.find((m) => m.timestamp_ms === timestampMs);
+    const target = messages.find(
+      (m) => m.timestamp_ms === timestampMs && (!authorAci || m.sender_aci === authorAci)
+    );
     if (!target || !scrollEl) {
       onToast('Original message is older than loaded history');
       return;

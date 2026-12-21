@@ -51,8 +51,8 @@
       searching = false;
       return;
     }
+    searching = true;
     searchTimer = setTimeout(async () => {
-      searching = true;
       try {
         const res = await api.search(trimmed);
         if (seq !== searchSeq) return;

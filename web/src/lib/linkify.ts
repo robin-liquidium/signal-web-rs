@@ -102,7 +102,21 @@ const PATH_REQUIRED_TLDS = new Set([
 const CANDIDATE_RE =
   /(?<![a-z0-9_])(https?:\/\/[^\s<>"`]+)|(?<![a-z0-9_])(mailto:[a-z0-9][a-z0-9._%+'-]{0,63}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126}(?:\?[^\s<>"`]+)?)|(?<=^|[\s([{"'«“‘<—–])(www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126}(?:[/?#:][^\s<>"`]*)?)|(?<=^|[\s([{"'«“‘<—–])([a-z0-9][a-z0-9._%+'-]{0,63}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126})|(?<=^|[\s([{"'«“‘<—–])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}[a-z]{2,24}(?::\d+)?(?:[/?#][^\s<>"`]*)?)/gi;
 
-const TRAILING_PUNCT_RE = /[.,;:!?'"”’»›…]+$/;
+const TRAILING_PUNCT_CHARS = new Set([
+  '.',
+  ',',
+  ';',
+  ':',
+  '!',
+  '?',
+  "'",
+  '"',
+  '”',
+  '’',
+  '»',
+  '›',
+  '…',
+]);
 
 const BRACKET_PAIRS: Record<string, string> = {
   ')': '(',
@@ -111,28 +125,35 @@ const BRACKET_PAIRS: Record<string, string> = {
   '>': '<',
 };
 
-function countChar(s: string, ch: string): number {
-  let count = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === ch) count++;
-  }
-  return count;
-}
+const BRACKET_CHARS = new Set(['(', ')', '[', ']', '{', '}', '<', '>']);
 
 function trimTrailingPunctuation(raw: string): string {
-  let s = raw;
-  while (s.length > 0) {
-    const prev = s;
-    s = s.replace(TRAILING_PUNCT_RE, '');
-    if (s.length === 0) break;
-    const last = s[s.length - 1];
-    const opener = BRACKET_PAIRS[last];
-    if (opener && countChar(s, last) > countChar(s, opener)) {
-      s = s.slice(0, -1);
+  let end = raw.length;
+  // Track counts only for bracket characters across raw[0..end] in a single O(n) pass.
+  const counts: Record<string, number> = {};
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (BRACKET_CHARS.has(ch)) {
+      counts[ch] = (counts[ch] ?? 0) + 1;
     }
-    if (s === prev) break;
   }
-  return s;
+  while (end > 0) {
+    let trimmed = false;
+    while (end > 0 && TRAILING_PUNCT_CHARS.has(raw[end - 1])) {
+      end--;
+      trimmed = true;
+    }
+    if (end === 0) break;
+    const last = raw[end - 1];
+    const opener = BRACKET_PAIRS[last];
+    if (opener && (counts[last] ?? 0) > (counts[opener] ?? 0)) {
+      counts[last]--;
+      end--;
+      trimmed = true;
+    }
+    if (!trimmed) break;
+  }
+  return raw.slice(0, end);
 }
 
 function hasValidLeftBoundary(text: string, index: number): boolean {
@@ -168,7 +189,11 @@ function toSafeHref(candidate: string): string | null {
   try {
     const url = new URL(candidate);
     if (url.protocol === 'http:' || url.protocol === 'https:') {
-      if (!isValidHttpHostname(url.hostname, Boolean(url.port))) return null;
+      const schemeIdx = candidate.indexOf('://');
+      const authority =
+        schemeIdx >= 0 ? candidate.slice(schemeIdx + 3).split(/[/?#]/, 1)[0] : '';
+      const hasExplicitPort = Boolean(url.port) || /:\d+$/.test(authority);
+      if (!isValidHttpHostname(url.hostname, hasExplicitPort)) return null;
       return url.href;
     }
     if (url.protocol === 'mailto:') {

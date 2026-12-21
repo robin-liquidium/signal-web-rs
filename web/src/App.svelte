@@ -302,12 +302,7 @@
         try {
           await api.markRead(id, lastSender, tsList);
           const currentConv = conversations.find((c) => c.id === id);
-          if (
-            currentConv &&
-            seq === selectSeq &&
-            activeId === id &&
-            (currentConv.last_message_ts ?? 0) <= readUpToTs
-          ) {
+          if (currentConv && (currentConv.last_message_ts ?? 0) <= readUpToTs) {
             upsertConv({ ...currentConv, unread_count: 0, marked_unread: false });
           }
         } catch {
