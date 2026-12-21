@@ -262,7 +262,7 @@ mod tests {
     use tokio::sync::broadcast;
     use tower::ServiceExt;
 
-    async fn build_test_app() -> (Router, tempfile::TempDir) {
+    async fn build_test_app() -> (Router, SignalEngineHandle, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             data_dir: dir.path().to_path_buf(),
@@ -306,15 +306,15 @@ mod tests {
             db,
             auth,
             push,
-            engine,
+            engine: engine.clone(),
             ws_sem: Arc::new(Semaphore::new(32)),
         });
-        (build_router(state), dir)
+        (build_router(state), engine, dir)
     }
 
     #[tokio::test]
     async fn api_auth_security_headers_and_spa_serving() {
-        let (app, _dir) = build_test_app().await;
+        let (app, engine, _dir) = build_test_app().await;
 
         let res = app
             .clone()
@@ -397,5 +397,9 @@ mod tests {
         assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "text/html");
         let body = res.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&body).contains("<div id=\"app\"></div>"));
+
+        // Shut down the background Signal engine thread before TempDir drops / process exits
+        // so SQLCipher/OpenSSL teardown never races with a live worker thread.
+        engine.shutdown().await;
     }
 }

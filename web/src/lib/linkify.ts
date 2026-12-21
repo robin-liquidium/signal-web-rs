@@ -92,14 +92,15 @@ const PATH_REQUIRED_TLDS = new Set([
   'pro',
 ]);
 
-// Linear-time candidate matcher:
+// Linear-time candidate matcher with lookbehind start boundaries and RFC-bounded lengths
+// so long non-link tokens never trigger quadratic rescanning:
 // 1. Explicit http(s):// URLs (allows internal apostrophes like Wikipedia's /O'Brien)
 // 2. Explicit mailto: URLs (with optional ?subject=... query params)
 // 3. www.<domain> URLs
-// 4. Plain email addresses (local@domain.tld, supporting RFC 5322 apostrophe in local part)
+// 4. Plain email addresses (local@domain.tld, RFC 5321 <=64-char local part)
 // 5. Bare domains with optional port and path/query/hash
 const CANDIDATE_RE =
-  /(https?:\/\/[^\s<>"`]+)|(mailto:[a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\?[^\s<>"`]+)?)|(www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#:][^\s<>"`]*)?)|([a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d+)?(?:[/?#][^\s<>"`]*)?)/gi;
+  /(?<![a-z0-9_])(https?:\/\/[^\s<>"`]+)|(?<![a-z0-9_])(mailto:[a-z0-9][a-z0-9._%+'-]{0,63}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126}(?:\?[^\s<>"`]+)?)|(?<=^|[\s([{"'«“‘<—–])(www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126}(?:[/?#:][^\s<>"`]*)?)|(?<=^|[\s([{"'«“‘<—–])([a-z0-9][a-z0-9._%+'-]{0,63}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126})|(?<=^|[\s([{"'«“‘<—–])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}[a-z]{2,24}(?::\d+)?(?:[/?#][^\s<>"`]*)?)/gi;
 
 const TRAILING_PUNCT_RE = /[.,;:!?'"”’»›…]+$/;
 
@@ -232,6 +233,10 @@ function pushText(segments: TextSegment[], text: string): void {
  */
 export function linkifyText(text: string): TextSegment[] {
   if (!text) return [];
+  // Fast path: plain text with no dot, @, or scheme separator cannot contain any link.
+  if (!text.includes('.') && !text.includes('@') && !text.includes('://')) {
+    return [{ text }];
+  }
   const segments: TextSegment[] = [];
   let cursor = 0;
 

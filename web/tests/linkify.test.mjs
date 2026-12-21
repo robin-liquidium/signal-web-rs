@@ -163,3 +163,18 @@ test('preserves apostrophes in URLs/emails and query parameters in mailto links'
     { text: '!' },
   ]);
 });
+
+test('handles very long non-link tokens in linear time', () => {
+  const adversarialInputs = [
+    'a'.repeat(100_000),
+    `${'a'.repeat(100_000)}@`,
+    `${'a'.repeat(100_000)}.invalidtld`,
+    'a.'.repeat(50_000),
+  ];
+  const start = performance.now();
+  for (const input of adversarialInputs) {
+    assert.deepEqual(linkifyText(input), [{ text: input }]);
+  }
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 250, `expected linear-time scan (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+});
