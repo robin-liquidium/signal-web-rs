@@ -32,6 +32,7 @@
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let selectSeq = 0;
   const convFetchEpoch = new Map<string, number>();
+  const oldestFetchedTsByConv = new Map<string, number>();
   const inflightFetchBuffers = new Map<string, Set<ServerEvent[]>>();
 
   function bumpConvEpoch(convId: string): number {
@@ -212,9 +213,17 @@
           loadConversations();
         }
         break;
-      case 'conversation_updated':
+      case 'conversation_updated': {
         upsertConv(ev.conversation);
+        const existing = messagesByConv[ev.conversation.id];
+        if (existing?.some((m) => isExpiredMessage(m))) {
+          messagesByConv = {
+            ...messagesByConv,
+            [ev.conversation.id]: existing.filter((m) => !isExpiredMessage(m)),
+          };
+        }
         break;
+      }
       case 'message_new':
       case 'message_updated':
         recordInflightEvent(ev.message.conversation_id, ev);
@@ -270,14 +279,21 @@
       if (seq !== selectSeq || activeId !== id || (convFetchEpoch.get(id) ?? 0) !== epoch) {
         return;
       }
-      messagesByConv = { ...messagesByConv, [id]: res.messages };
+      if (res.messages.length > 0) {
+        oldestFetchedTsByConv.set(id, res.messages[0].timestamp_ms);
+      } else {
+        oldestFetchedTsByConv.delete(id);
+      }
+      const freshMessages = res.messages.filter((m) => !isExpiredMessage(m));
+      messagesByConv = { ...messagesByConv, [id]: freshMessages };
       for (const ev of buf.events) {
         applyMessageEvent(ev);
       }
       hasMoreByConv = { ...hasMoreByConv, [id]: res.has_more };
-      const latest = messagesByConv[id] ?? res.messages;
+      const latest = messagesByConv[id] ?? freshMessages;
       const conv = conversations.find((c) => c.id === id);
       if (conv && conv.unread_count > 0 && activeId === id) {
+        const readUpToTs = latest.at(-1)?.timestamp_ms ?? 0;
         const unreadIncoming = latest.filter((m) => !m.is_outgoing).slice(-10);
         const lastSender = unreadIncoming.at(-1)?.sender_aci;
         const tsList = unreadIncoming
@@ -286,7 +302,12 @@
         try {
           await api.markRead(id, lastSender, tsList);
           const currentConv = conversations.find((c) => c.id === id);
-          if (currentConv && seq === selectSeq && activeId === id) {
+          if (
+            currentConv &&
+            seq === selectSeq &&
+            activeId === id &&
+            (currentConv.last_message_ts ?? 0) <= readUpToTs
+          ) {
             upsertConv({ ...currentConv, unread_count: 0, marked_unread: false });
           }
         } catch {
@@ -304,8 +325,7 @@
   async function loadOlder() {
     const convId = activeId;
     if (!convId || loadingOlderByConv[convId]) return;
-    const cur = messagesByConv[convId] ?? [];
-    const oldest = cur[0]?.timestamp_ms;
+    const oldest = oldestFetchedTsByConv.get(convId) ?? messagesByConv[convId]?.[0]?.timestamp_ms;
     if (!oldest) return;
     const epoch = convFetchEpoch.get(convId) ?? 0;
     loadingOlderByConv = { ...loadingOlderByConv, [convId]: true };
@@ -313,12 +333,20 @@
     try {
       const res = await api.listMessages(convId, oldest, 60);
       // Discard if a full refresh invalidated this pagination cursor while in flight.
-      const latest = messagesByConv[convId] ?? [];
-      if ((convFetchEpoch.get(convId) ?? 0) !== epoch || latest[0]?.timestamp_ms !== oldest) {
+      if (
+        (convFetchEpoch.get(convId) ?? 0) !== epoch ||
+        oldestFetchedTsByConv.get(convId) !== oldest
+      ) {
         return;
       }
+      if (res.messages.length > 0) {
+        oldestFetchedTsByConv.set(convId, res.messages[0].timestamp_ms);
+      }
+      const latest = (messagesByConv[convId] ?? []).filter((m) => !isExpiredMessage(m));
       const existingIds = new Set(latest.map((m) => m.id));
-      const olderUnique = res.messages.filter((m) => !existingIds.has(m.id));
+      const olderUnique = res.messages.filter(
+        (m) => !isExpiredMessage(m) && !existingIds.has(m.id)
+      );
       messagesByConv = {
         ...messagesByConv,
         [convId]: [...olderUnique, ...latest].sort((a, b) => a.timestamp_ms - b.timestamp_ms),

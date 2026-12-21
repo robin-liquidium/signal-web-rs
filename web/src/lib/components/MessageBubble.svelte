@@ -253,14 +253,24 @@
                     />
                   </button>
                 {:else if isInlineImage(att)}
-                  <div class="file-card unavailable">
+                  <button
+                    type="button"
+                    class="file-card unavailable retry-btn"
+                    onclick={() => {
+                      const next = { ...failedImages };
+                      delete next[att.id];
+                      failedImages = next;
+                    }}
+                    title="Retry loading image"
+                  >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
                       <circle cx="8.5" cy="8.5" r="1.5" />
                       <polyline points="21 15 16 10 5 21" />
                     </svg>
                     <span class="file-name">{att.file_name || 'Image unavailable'}</span>
-                  </div>
+                    <span class="file-size">Retry</span>
+                  </button>
                 {:else if isInlineVideo(att)}
                   <!-- svelte-ignore a11y_media_has_caption -->
                   <video class="media-vid" controls preload="metadata" src={attUrl(att)}></video>
@@ -690,7 +700,15 @@
     font-size: 0.84rem;
   }
   .file-card.unavailable {
-    opacity: 0.72;
+    opacity: 0.8;
+  }
+  .file-card.retry-btn {
+    border: none;
+    width: 100%;
+    text-align: left;
+  }
+  .file-card.retry-btn:hover {
+    opacity: 1;
   }
   .file-name {
     overflow: hidden;
