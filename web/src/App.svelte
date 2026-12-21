@@ -21,7 +21,7 @@
   let activeId = $state<string | null>(null);
   let messagesByConv = $state<Record<string, ChatMessage[]>>({});
   let hasMoreByConv = $state<Record<string, boolean>>({});
-  let loadingOlder = $state(false);
+  let loadingOlderByConv = $state<Record<string, boolean>>({});
   let typingByConv = $state<Record<string, string[]>>({});
   let showNewChat = $state(false);
   let showSettings = $state(false);
@@ -30,6 +30,42 @@
 
   let stopWs: (() => void) | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let selectSeq = 0;
+  const convFetchEpoch = new Map<string, number>();
+  const oldestFetchedTsByConv = new Map<string, number>();
+  const inflightFetchBuffers = new Map<string, Set<ServerEvent[]>>();
+
+  function bumpConvEpoch(convId: string): number {
+    const next = (convFetchEpoch.get(convId) ?? 0) + 1;
+    convFetchEpoch.set(convId, next);
+    return next;
+  }
+
+  function isExpiredMessage(msg: ChatMessage, now = Date.now()): boolean {
+    return (
+      msg.expires_in_seconds !== null &&
+      msg.expires_in_seconds > 0 &&
+      msg.expire_start_ms !== null &&
+      msg.expire_start_ms + msg.expires_in_seconds * 1000 <= now
+    );
+  }
+
+  function beginFetchBuffer(convId: string): { events: ServerEvent[]; release: () => void } {
+    const events: ServerEvent[] = [];
+    let buffers = inflightFetchBuffers.get(convId);
+    if (!buffers) {
+      buffers = new Set();
+      inflightFetchBuffers.set(convId, buffers);
+    }
+    buffers.add(events);
+    return {
+      events,
+      release: () => {
+        buffers.delete(events);
+        if (buffers.size === 0) inflightFetchBuffers.delete(convId);
+      },
+    };
+  }
 
   function showToast(msg: string, error = false) {
     toast = { msg, error };
@@ -63,59 +99,37 @@
     }
   }
 
-  function upsertMsg(msg: ChatMessage) {
+  function upsertMsg(msg: ChatMessage, allowInsert = true) {
     const list = messagesByConv[msg.conversation_id] ?? [];
     const idx = list.findIndex((m) => m.id === msg.id);
+    if (isExpiredMessage(msg)) {
+      if (idx >= 0) {
+        messagesByConv = {
+          ...messagesByConv,
+          [msg.conversation_id]: list.filter((m) => m.id !== msg.id),
+        };
+      }
+      return;
+    }
     if (idx >= 0) {
+      // Never let a stale edit/response overwrite a deletion tombstone.
+      if (list[idx].deleted && !msg.deleted) return;
       const next = [...list];
       next[idx] = msg;
       messagesByConv = { ...messagesByConv, [msg.conversation_id]: next };
-    } else {
+    } else if (allowInsert) {
       const next = [...list, msg].sort((a, b) => a.timestamp_ms - b.timestamp_ms);
       messagesByConv = { ...messagesByConv, [msg.conversation_id]: next };
     }
   }
 
-  function handleEvent(ev: ServerEvent) {
+  function applyMessageEvent(ev: ServerEvent) {
     switch (ev.type) {
-      case 'status': {
-        const wasLinked = status?.linked ?? false;
-        status = ev.status;
-        if (ev.status.linked && ev.status.state === 'connected' && !wasLinked) {
-          loadConversations();
-        }
-        break;
-      }
-      case 'link_qr':
-        if (status) {
-          status = { ...status, qr_svg: ev.qr_svg, qr_url: ev.qr_url, state: 'awaiting_qr_scan' };
-        }
-        break;
-      case 'history_transfer':
-        if (status) {
-          status = { ...status, history_transfer: ev.progress };
-        }
-        if (ev.progress.phase === 'completed') {
-          showToast(
-            `Imported ${ev.progress.messages_imported.toLocaleString()} messages from your phone`
-          );
-          loadConversations();
-        }
-        break;
-      case 'conversation_updated':
-        upsertConv(ev.conversation);
-        break;
       case 'message_new':
+        upsertMsg(ev.message, true);
+        break;
       case 'message_updated':
-        upsertMsg(ev.message);
-        if (
-          ev.type === 'message_new' &&
-          ev.message.conversation_id === activeId &&
-          !ev.message.is_outgoing &&
-          document.visibilityState === 'visible'
-        ) {
-          api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
-        }
+        upsertMsg(ev.message, false);
         break;
       case 'message_deleted': {
         const list = messagesByConv[ev.conversation_id];
@@ -162,6 +176,73 @@
         }
         break;
       }
+    }
+  }
+
+  function recordInflightEvent(convId: string, ev: ServerEvent) {
+    const buffers = inflightFetchBuffers.get(convId);
+    if (!buffers) return;
+    for (const buf of buffers) {
+      buf.push(ev);
+    }
+  }
+
+  function handleEvent(ev: ServerEvent) {
+    switch (ev.type) {
+      case 'status': {
+        const wasLinked = status?.linked ?? false;
+        status = ev.status;
+        if (ev.status.linked && ev.status.state === 'connected' && !wasLinked) {
+          loadConversations();
+        }
+        break;
+      }
+      case 'link_qr':
+        if (status) {
+          status = { ...status, qr_svg: ev.qr_svg, qr_url: ev.qr_url, state: 'awaiting_qr_scan' };
+        }
+        break;
+      case 'history_transfer':
+        if (status) {
+          status = { ...status, history_transfer: ev.progress };
+        }
+        if (ev.progress.phase === 'completed') {
+          showToast(
+            `Imported ${ev.progress.messages_imported.toLocaleString()} messages from your phone`
+          );
+          loadConversations();
+        }
+        break;
+      case 'conversation_updated': {
+        upsertConv(ev.conversation);
+        const existing = messagesByConv[ev.conversation.id];
+        if (existing?.some((m) => isExpiredMessage(m))) {
+          messagesByConv = {
+            ...messagesByConv,
+            [ev.conversation.id]: existing.filter((m) => !isExpiredMessage(m)),
+          };
+        }
+        break;
+      }
+      case 'message_new':
+      case 'message_updated':
+        recordInflightEvent(ev.message.conversation_id, ev);
+        applyMessageEvent(ev);
+        if (
+          ev.type === 'message_new' &&
+          ev.message.conversation_id === activeId &&
+          !ev.message.is_outgoing &&
+          document.visibilityState === 'visible'
+        ) {
+          api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
+        }
+        break;
+      case 'message_deleted':
+      case 'reaction_updated':
+      case 'receipt_updated':
+        recordInflightEvent(ev.conversation_id, ev);
+        applyMessageEvent(ev);
+        break;
       case 'typing': {
         const cur = typingByConv[ev.conversation_id] ?? [];
         const next = ev.started
@@ -190,40 +271,88 @@
 
   async function selectConversation(id: string) {
     activeId = id;
+    const seq = ++selectSeq;
+    const epoch = bumpConvEpoch(id);
+    const buf = beginFetchBuffer(id);
     try {
       const res = await api.listMessages(id, undefined, 60);
-      messagesByConv = { ...messagesByConv, [id]: res.messages };
+      if (seq !== selectSeq || activeId !== id || (convFetchEpoch.get(id) ?? 0) !== epoch) {
+        return;
+      }
+      if (res.messages.length > 0) {
+        oldestFetchedTsByConv.set(id, res.messages[0].timestamp_ms);
+      } else {
+        oldestFetchedTsByConv.delete(id);
+      }
+      const freshMessages = res.messages.filter((m) => !isExpiredMessage(m));
+      messagesByConv = { ...messagesByConv, [id]: freshMessages };
+      for (const ev of buf.events) {
+        applyMessageEvent(ev);
+      }
       hasMoreByConv = { ...hasMoreByConv, [id]: res.has_more };
+      const latest = messagesByConv[id] ?? freshMessages;
       const conv = conversations.find((c) => c.id === id);
-      if (conv && conv.unread_count > 0) {
-        const unreadIncoming = res.messages.filter((m) => !m.is_outgoing).slice(-10);
+      if (conv && conv.unread_count > 0 && activeId === id) {
+        const readUpToTs = latest.at(-1)?.timestamp_ms ?? 0;
+        const unreadIncoming = latest.filter((m) => !m.is_outgoing).slice(-10);
         const lastSender = unreadIncoming.at(-1)?.sender_aci;
         const tsList = unreadIncoming
           .filter((m) => m.sender_aci === lastSender)
           .map((m) => m.timestamp_ms);
-        await api.markRead(id, lastSender, tsList).catch(() => {});
-        upsertConv({ ...conv, unread_count: 0, marked_unread: false });
+        try {
+          await api.markRead(id, lastSender, tsList);
+          const currentConv = conversations.find((c) => c.id === id);
+          if (currentConv && (currentConv.last_message_ts ?? 0) <= readUpToTs) {
+            upsertConv({ ...currentConv, unread_count: 0, marked_unread: false });
+          }
+        } catch {
+          // Keep unread badge if marking read failed.
+        }
       }
     } catch (err) {
+      if (seq !== selectSeq || activeId !== id) return;
       showToast(err instanceof Error ? err.message : 'Failed to load messages', true);
+    } finally {
+      buf.release();
     }
   }
 
   async function loadOlder() {
-    if (!activeId || loadingOlder) return;
-    const cur = messagesByConv[activeId] ?? [];
-    const oldest = cur[0]?.timestamp_ms;
+    const convId = activeId;
+    if (!convId || loadingOlderByConv[convId]) return;
+    const oldest = oldestFetchedTsByConv.get(convId) ?? messagesByConv[convId]?.[0]?.timestamp_ms;
     if (!oldest) return;
-    loadingOlder = true;
+    const epoch = convFetchEpoch.get(convId) ?? 0;
+    loadingOlderByConv = { ...loadingOlderByConv, [convId]: true };
+    const buf = beginFetchBuffer(convId);
     try {
-      const res = await api.listMessages(activeId, oldest, 60);
+      const res = await api.listMessages(convId, oldest, 60);
+      // Discard if a full refresh invalidated this pagination cursor while in flight.
+      if (
+        (convFetchEpoch.get(convId) ?? 0) !== epoch ||
+        oldestFetchedTsByConv.get(convId) !== oldest
+      ) {
+        return;
+      }
+      if (res.messages.length > 0) {
+        oldestFetchedTsByConv.set(convId, res.messages[0].timestamp_ms);
+      }
+      const latest = (messagesByConv[convId] ?? []).filter((m) => !isExpiredMessage(m));
+      const existingIds = new Set(latest.map((m) => m.id));
+      const olderUnique = res.messages.filter(
+        (m) => !isExpiredMessage(m) && !existingIds.has(m.id)
+      );
       messagesByConv = {
         ...messagesByConv,
-        [activeId]: [...res.messages, ...cur],
+        [convId]: [...olderUnique, ...latest].sort((a, b) => a.timestamp_ms - b.timestamp_ms),
       };
-      hasMoreByConv = { ...hasMoreByConv, [activeId]: res.has_more };
+      for (const ev of buf.events) {
+        applyMessageEvent(ev);
+      }
+      hasMoreByConv = { ...hasMoreByConv, [convId]: res.has_more };
     } finally {
-      loadingOlder = false;
+      buf.release();
+      loadingOlderByConv = { ...loadingOlderByConv, [convId]: false };
     }
   }
 
@@ -309,13 +438,24 @@
       {#if activeConv}
         <ChatView
           conversation={activeConv}
+          ownAci={status.aci}
           messages={messagesByConv[activeConv.id] ?? []}
           hasMore={hasMoreByConv[activeConv.id] ?? false}
-          {loadingOlder}
+          loadingOlder={Boolean(loadingOlderByConv[activeConv.id])}
           typingSenders={typingByConv[activeConv.id] ?? []}
-          onBack={() => (activeId = null)}
+          onBack={() => {
+            selectSeq++;
+            activeId = null;
+          }}
           onLoadOlder={loadOlder}
-          onMessageSent={upsertMsg}
+          onMessageSent={(msg, kind) => {
+            const ev: ServerEvent =
+              kind === 'new'
+                ? { type: 'message_new', message: msg }
+                : { type: 'message_updated', message: msg };
+            recordInflightEvent(msg.conversation_id, ev);
+            applyMessageEvent(ev);
+          }}
           onToast={showToast}
           onConversationChanged={upsertConv}
         />

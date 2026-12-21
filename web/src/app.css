@@ -14,6 +14,8 @@
   --bubble-out-text: #ffffff;
   --bubble-in: #e9e9ec;
   --bubble-in-text: #1b1b1d;
+  --bubble-in-link: #1a56db;
+  --bubble-in-link-hover: #1443ad;
   --date-pill-bg: #f0f1f4;
   --danger: #dc2626;
   --success: #16a34a;
@@ -37,6 +39,8 @@
   --bubble-out-text: #ffffff;
   --bubble-in: #2b2c31;
   --bubble-in-text: #e9eaed;
+  --bubble-in-link: #7aa7ff;
+  --bubble-in-link-hover: #9ec0ff;
   --date-pill-bg: #27292e;
   --danger: #ef4444;
   --success: #22c55e;
