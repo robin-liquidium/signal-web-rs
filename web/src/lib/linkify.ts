@@ -99,7 +99,7 @@ const PATH_REQUIRED_TLDS = new Set([
 // 4. Plain email addresses (local@domain.tld, supporting RFC 5322 apostrophe in local part)
 // 5. Bare domains with optional port and path/query/hash
 const CANDIDATE_RE =
-  /(https?:\/\/[^\s<>"`]+)|(mailto:[a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\?[^\s<>"`]+)?)|(www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#:][^\s<>"`]*)?)|([a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"`]*)?)/gi;
+  /(https?:\/\/[^\s<>"`]+)|(mailto:[a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\?[^\s<>"`]+)?)|(www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#:][^\s<>"`]*)?)|([a-z0-9][a-z0-9._%+'-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d+)?(?:[/?#][^\s<>"`]*)?)/gi;
 
 const TRAILING_PUNCT_RE = /[.,;:!?'"”’»›…]+$/;
 

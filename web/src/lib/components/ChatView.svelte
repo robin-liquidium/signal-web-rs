@@ -15,7 +15,7 @@
     typingSenders: string[];
     onBack: () => void;
     onLoadOlder: () => void;
-    onMessageSent: (msg: ChatMessage) => void;
+    onMessageSent: (msg: ChatMessage, kind: 'new' | 'updated') => void;
     onToast: (msg: string, isError?: boolean) => void;
     onConversationChanged: (conv: Conversation) => void;
   }
@@ -167,7 +167,7 @@
     try {
       if (editing) {
         const res = await api.editMessage(targetConvId, editing.timestamp_ms, text);
-        onMessageSent(res.message);
+        onMessageSent(res.message, 'updated');
         editing = null;
         if (conversation.id === targetConvId) draft = '';
         draftsByConv = { ...draftsByConv, [targetConvId]: '' };
@@ -183,7 +183,7 @@
             : null,
           files: stagedFiles,
         });
-        onMessageSent(res.message);
+        onMessageSent(res.message, 'new');
         if (conversation.id === targetConvId) draft = '';
         draftsByConv = { ...draftsByConv, [targetConvId]: '' };
         replyTo = null;

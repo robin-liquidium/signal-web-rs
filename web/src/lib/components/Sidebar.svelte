@@ -46,8 +46,8 @@
     if (searchTimer) clearTimeout(searchTimer);
     const seq = ++searchSeq;
     const trimmed = query.trim();
+    searchHits = [];
     if (trimmed.length < 2) {
-      searchHits = [];
       searching = false;
       return;
     }

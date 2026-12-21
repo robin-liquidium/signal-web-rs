@@ -31,7 +31,23 @@
   let stopWs: (() => void) | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let selectSeq = 0;
+  const convFetchEpoch = new Map<string, number>();
   const inflightFetchBuffers = new Map<string, Set<ServerEvent[]>>();
+
+  function bumpConvEpoch(convId: string): number {
+    const next = (convFetchEpoch.get(convId) ?? 0) + 1;
+    convFetchEpoch.set(convId, next);
+    return next;
+  }
+
+  function isExpiredMessage(msg: ChatMessage, now = Date.now()): boolean {
+    return (
+      msg.expires_in_seconds !== null &&
+      msg.expires_in_seconds > 0 &&
+      msg.expire_start_ms !== null &&
+      msg.expire_start_ms + msg.expires_in_seconds * 1000 <= now
+    );
+  }
 
   function beginFetchBuffer(convId: string): { events: ServerEvent[]; release: () => void } {
     const events: ServerEvent[] = [];
@@ -82,14 +98,25 @@
     }
   }
 
-  function upsertMsg(msg: ChatMessage) {
+  function upsertMsg(msg: ChatMessage, allowInsert = true) {
     const list = messagesByConv[msg.conversation_id] ?? [];
     const idx = list.findIndex((m) => m.id === msg.id);
+    if (isExpiredMessage(msg)) {
+      if (idx >= 0) {
+        messagesByConv = {
+          ...messagesByConv,
+          [msg.conversation_id]: list.filter((m) => m.id !== msg.id),
+        };
+      }
+      return;
+    }
     if (idx >= 0) {
+      // Never let a stale edit/response overwrite a deletion tombstone.
+      if (list[idx].deleted && !msg.deleted) return;
       const next = [...list];
       next[idx] = msg;
       messagesByConv = { ...messagesByConv, [msg.conversation_id]: next };
-    } else {
+    } else if (allowInsert) {
       const next = [...list, msg].sort((a, b) => a.timestamp_ms - b.timestamp_ms);
       messagesByConv = { ...messagesByConv, [msg.conversation_id]: next };
     }
@@ -98,8 +125,10 @@
   function applyMessageEvent(ev: ServerEvent) {
     switch (ev.type) {
       case 'message_new':
+        upsertMsg(ev.message, true);
+        break;
       case 'message_updated':
-        upsertMsg(ev.message);
+        upsertMsg(ev.message, false);
         break;
       case 'message_deleted': {
         const list = messagesByConv[ev.conversation_id];
@@ -234,10 +263,13 @@
   async function selectConversation(id: string) {
     activeId = id;
     const seq = ++selectSeq;
+    const epoch = bumpConvEpoch(id);
     const buf = beginFetchBuffer(id);
     try {
       const res = await api.listMessages(id, undefined, 60);
-      if (seq !== selectSeq) return;
+      if (seq !== selectSeq || activeId !== id || (convFetchEpoch.get(id) ?? 0) !== epoch) {
+        return;
+      }
       messagesByConv = { ...messagesByConv, [id]: res.messages };
       for (const ev of buf.events) {
         applyMessageEvent(ev);
@@ -245,17 +277,24 @@
       hasMoreByConv = { ...hasMoreByConv, [id]: res.has_more };
       const latest = messagesByConv[id] ?? res.messages;
       const conv = conversations.find((c) => c.id === id);
-      if (conv && conv.unread_count > 0) {
+      if (conv && conv.unread_count > 0 && activeId === id) {
         const unreadIncoming = latest.filter((m) => !m.is_outgoing).slice(-10);
         const lastSender = unreadIncoming.at(-1)?.sender_aci;
         const tsList = unreadIncoming
           .filter((m) => m.sender_aci === lastSender)
           .map((m) => m.timestamp_ms);
-        await api.markRead(id, lastSender, tsList).catch(() => {});
-        upsertConv({ ...conv, unread_count: 0, marked_unread: false });
+        try {
+          await api.markRead(id, lastSender, tsList);
+          const currentConv = conversations.find((c) => c.id === id);
+          if (currentConv && seq === selectSeq && activeId === id) {
+            upsertConv({ ...currentConv, unread_count: 0, marked_unread: false });
+          }
+        } catch {
+          // Keep unread badge if marking read failed.
+        }
       }
     } catch (err) {
-      if (seq !== selectSeq) return;
+      if (seq !== selectSeq || activeId !== id) return;
       showToast(err instanceof Error ? err.message : 'Failed to load messages', true);
     } finally {
       buf.release();
@@ -268,11 +307,16 @@
     const cur = messagesByConv[convId] ?? [];
     const oldest = cur[0]?.timestamp_ms;
     if (!oldest) return;
+    const epoch = convFetchEpoch.get(convId) ?? 0;
     loadingOlderByConv = { ...loadingOlderByConv, [convId]: true };
     const buf = beginFetchBuffer(convId);
     try {
       const res = await api.listMessages(convId, oldest, 60);
+      // Discard if a full refresh invalidated this pagination cursor while in flight.
       const latest = messagesByConv[convId] ?? [];
+      if ((convFetchEpoch.get(convId) ?? 0) !== epoch || latest[0]?.timestamp_ms !== oldest) {
+        return;
+      }
       const existingIds = new Set(latest.map((m) => m.id));
       const olderUnique = res.messages.filter((m) => !existingIds.has(m.id));
       messagesByConv = {
@@ -376,11 +420,18 @@
           hasMore={hasMoreByConv[activeConv.id] ?? false}
           loadingOlder={Boolean(loadingOlderByConv[activeConv.id])}
           typingSenders={typingByConv[activeConv.id] ?? []}
-          onBack={() => (activeId = null)}
+          onBack={() => {
+            selectSeq++;
+            activeId = null;
+          }}
           onLoadOlder={loadOlder}
-          onMessageSent={(msg) => {
-            recordInflightEvent(msg.conversation_id, { type: 'message_updated', message: msg });
-            upsertMsg(msg);
+          onMessageSent={(msg, kind) => {
+            const ev: ServerEvent =
+              kind === 'new'
+                ? { type: 'message_new', message: msg }
+                : { type: 'message_updated', message: msg };
+            recordInflightEvent(msg.conversation_id, ev);
+            applyMessageEvent(ev);
           }}
           onToast={showToast}
           onConversationChanged={upsertConv}

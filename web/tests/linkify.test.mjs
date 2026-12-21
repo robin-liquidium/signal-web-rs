@@ -105,6 +105,12 @@ test('handles localhost, IPv4, IPv6, intranet ports, uppercase schemes, IDN, and
     { text: ' and ' },
     { text: 'https://münchen.de/info', href: 'https://xn--mnchen-3ya.de/info' },
   ]);
+
+  assert.deepEqual(linkifyText('Full port example.com:044300/docs stays intact'), [
+    { text: 'Full port ' },
+    { text: 'example.com:044300/docs', href: 'https://example.com:44300/docs' },
+    { text: ' stays intact' },
+  ]);
 });
 
 test('does not match domain inside non-http schemes or invalid email TLDs', () => {
@@ -114,6 +120,7 @@ test('does not match domain inside non-http schemes or invalid email TLDs', () =
     'foo@bar.01',
     'www.---.com',
     'https://singlelabel',
+    'example.com:99999/docs',
   ];
   for (const input of safeInputs) {
     assert.deepEqual(linkifyText(input), [{ text: input }], `unexpected link in: ${input}`);
