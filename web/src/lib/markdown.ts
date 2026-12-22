@@ -238,7 +238,8 @@ function findClosingDelimiter(
 function parseInlineWithProtectedUrls(
   text: string,
   depth: number,
-  allowLinks: boolean
+  allowLinks: boolean,
+  concealUnclosedSpoilers = false
 ): InlineNode[] {
   if (!text) return [];
   if (depth > MAX_INLINE_DEPTH) {
@@ -277,26 +278,26 @@ function parseInlineWithProtectedUrls(
       continue;
     }
 
-    // Protect explicit scheme URLs (http://, https://, mailto:) and clean-boundary www. URLs
-    // so `_` / `*` / `~` inside URLs are untouched, while preserving emails like `sales@www.example.com`.
+    // Protect explicit scheme URLs (http://, https://, mailto:) and clean-boundary www./bare-path URLs
+    // so `_` / `*` / `~` inside URLs are untouched, while preserving emails like `sales@www.example.com`
+    // and stopping before `||` spoiler delimiters.
     if (
       (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M') &&
       (i === 0 || !/[a-zA-Z0-9_]/.test(text[i - 1]))
     ) {
       const rest = text.slice(i);
-      const schemeMatch = /^(?:https?:\/\/[^\s<>"`]+|mailto:[^\s<>"`]+)/i.exec(rest);
+      const schemeMatch =
+        /^(?:https?:\/\/(?:(?!\|\|)[^\s<>"`])+|mailto:(?:(?!\|\|)[^\s<>"`])+)/i.exec(rest);
       if (schemeMatch) {
         const segs = linkifyText(schemeMatch[0]);
-        if (segs.some((s) => s.href)) {
+        if (segs.length > 0 && segs[0].href) {
           flushPlain();
-          for (const seg of segs) {
-            if (seg.href && allowLinks) {
-              out.push({ type: 'link', href: seg.href, children: [{ type: 'text', text: seg.text }] });
-            } else {
-              pushInlineText(out, seg.text);
-            }
+          if (allowLinks) {
+            out.push({ type: 'link', href: segs[0].href, children: [{ type: 'text', text: segs[0].text }] });
+          } else {
+            pushInlineText(out, segs[0].text);
           }
-          i += schemeMatch[0].length;
+          i += segs[0].text.length;
           continue;
         }
       }
@@ -307,7 +308,8 @@ function parseInlineWithProtectedUrls(
       (i === 0 || /[\s([{"'«“‘<—–]/.test(text[i - 1]))
     ) {
       const rest = text.slice(i);
-      const wwwMatch = /^www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+(?:[/?#:][^\s<>"`]*)?/i.exec(rest);
+      const wwwMatch =
+        /^www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+(?:[/?#:](?:(?!\|\|)[^\s<>"`])*)?/i.exec(rest);
       if (wwwMatch) {
         const segs = linkifyText(wwwMatch[0]);
         if (segs.length > 0 && segs[0].href) {
@@ -331,7 +333,7 @@ function parseInlineWithProtectedUrls(
     ) {
       const rest = text.slice(i);
       const bareMatch =
-        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}[a-z]{2,24}(?::\d+)?[/?#][^\s<>"`]*/i.exec(
+        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}[a-z]{2,24}(?::\d+)?[/?#](?:(?!\|\|)[^\s<>"`])*/i.exec(
           rest
         );
       if (bareMatch) {
@@ -428,7 +430,12 @@ function parseInlineWithProtectedUrls(
       const closeIdx = findClosingDelimiter(text, i + 3, '***', false, noDelimUntil);
       if (closeIdx > i + 3) {
         flushPlain();
-        const inner = parseInlineWithProtectedUrls(text.slice(i + 3, closeIdx), depth + 1, allowLinks);
+        const inner = parseInlineWithProtectedUrls(
+          text.slice(i + 3, closeIdx),
+          depth + 1,
+          allowLinks,
+          concealUnclosedSpoilers
+        );
         out.push({ type: 'bold', children: [{ type: 'italic', children: inner }] });
         i = closeIdx + 3;
         continue;
@@ -444,7 +451,12 @@ function parseInlineWithProtectedUrls(
       const closeIdx = findClosingDelimiter(text, i + 2, delim, delim === '__', noDelimUntil);
       if (closeIdx > i + 2) {
         flushPlain();
-        const inner = parseInlineWithProtectedUrls(text.slice(i + 2, closeIdx), depth + 1, allowLinks);
+        const inner = parseInlineWithProtectedUrls(
+          text.slice(i + 2, closeIdx),
+          depth + 1,
+          allowLinks,
+          concealUnclosedSpoilers
+        );
         out.push({ type: 'bold', children: inner });
         i = closeIdx + 2;
         continue;
@@ -456,21 +468,39 @@ function parseInlineWithProtectedUrls(
       const closeIdx = findClosingDelimiter(text, i + 2, '~~', false, noDelimUntil);
       if (closeIdx > i + 2) {
         flushPlain();
-        const inner = parseInlineWithProtectedUrls(text.slice(i + 2, closeIdx), depth + 1, allowLinks);
+        const inner = parseInlineWithProtectedUrls(
+          text.slice(i + 2, closeIdx),
+          depth + 1,
+          allowLinks,
+          concealUnclosedSpoilers
+        );
         out.push({ type: 'strike', children: inner });
         i = closeIdx + 2;
         continue;
       }
     }
 
-    // Signal Spoiler: ||text||
+    // Signal Spoiler: ||text|| (and unclosed ||... in truncated compact previews)
     if (text.startsWith('||', i) && !isSpaceChar(text[i + 2])) {
       const closeIdx = findClosingDelimiter(text, i + 2, '||', false, noDelimUntil);
       if (closeIdx > i + 2) {
         flushPlain();
-        const inner = parseInlineWithProtectedUrls(text.slice(i + 2, closeIdx), depth + 1, allowLinks);
+        const inner = parseInlineWithProtectedUrls(
+          text.slice(i + 2, closeIdx),
+          depth + 1,
+          allowLinks,
+          concealUnclosedSpoilers
+        );
         out.push({ type: 'spoiler', children: inner });
         i = closeIdx + 2;
+        continue;
+      }
+      if (concealUnclosedSpoilers && i + 2 < text.length) {
+        const lineEnd = text.indexOf('\n', i + 2);
+        const end = lineEnd === -1 ? text.length : lineEnd;
+        flushPlain();
+        out.push({ type: 'spoiler', children: [{ type: 'text', text: text.slice(i + 2, end) }] });
+        i = end;
         continue;
       }
     }
@@ -483,7 +513,12 @@ function parseInlineWithProtectedUrls(
       const closeIdx = findClosingDelimiter(text, i + 1, ch, ch === '_', noDelimUntil);
       if (closeIdx > i + 1) {
         flushPlain();
-        const inner = parseInlineWithProtectedUrls(text.slice(i + 1, closeIdx), depth + 1, allowLinks);
+        const inner = parseInlineWithProtectedUrls(
+          text.slice(i + 1, closeIdx),
+          depth + 1,
+          allowLinks,
+          concealUnclosedSpoilers
+        );
         out.push({ type: 'italic', children: inner });
         i = closeIdx + 1;
         continue;
@@ -498,8 +533,12 @@ function parseInlineWithProtectedUrls(
   return out;
 }
 
-export function parseInline(text: string, allowLinks = true): InlineNode[] {
-  return parseInlineWithProtectedUrls(text, 0, allowLinks);
+export function parseInline(
+  text: string,
+  allowLinks = true,
+  concealUnclosedSpoilers = false
+): InlineNode[] {
+  return parseInlineWithProtectedUrls(text, 0, allowLinks, concealUnclosedSpoilers);
 }
 
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)[ \t]*$/;
@@ -521,7 +560,11 @@ function isBlockStarter(line: string): boolean {
   );
 }
 
-function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
+function parseBlocks(
+  lines: string[],
+  depth: number,
+  concealUnclosedSpoilers = false
+): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   let i = 0;
 
@@ -574,7 +617,7 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
       blocks.push({
         type: 'heading',
         level,
-        inlines: parseInline(headingMatch[2].trim()),
+        inlines: parseInline(headingMatch[2].trim(), true, concealUnclosedSpoilers),
       });
       i++;
       continue;
@@ -598,7 +641,7 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
       }
       blocks.push({
         type: 'blockquote',
-        blocks: parseBlocks(quoteLines, depth + 1),
+        blocks: parseBlocks(quoteLines, depth + 1, concealUnclosedSpoilers),
       });
       continue;
     }
@@ -659,11 +702,11 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
         }
 
         const item: MarkdownListItem = {
-          inlines: parseInline(contLines.join('\n')),
+          inlines: parseInline(contLines.join('\n'), true, concealUnclosedSpoilers),
         };
         if (checked !== undefined) item.checked = checked;
         if (nestedLines.length > 0) {
-          item.children = parseBlocks(nestedLines, depth + 1);
+          item.children = parseBlocks(nestedLines, depth + 1, concealUnclosedSpoilers);
         }
         items.push(item);
       }
@@ -681,7 +724,7 @@ function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
     }
     blocks.push({
       type: 'paragraph',
-      inlines: parseInline(paraLines.join('\n')),
+      inlines: parseInline(paraLines.join('\n'), true, concealUnclosedSpoilers),
     });
   }
 
@@ -761,7 +804,8 @@ export function inlineToPlainText(nodes: InlineNode[]): string {
  */
 export function parseInlinePreview(text: string): InlineNode[] {
   if (!text) return [];
-  const blocks = parseMarkdown(text);
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const blocks = parseBlocks(normalized.split('\n'), 0, true);
   const out: InlineNode[] = [];
 
   const appendSpace = () => {
@@ -792,27 +836,8 @@ export function parseInlinePreview(text: string): InlineNode[] {
     return res;
   };
 
-  const concealTruncatedSpoiler = (nodes: InlineNode[]): InlineNode[] => {
-    const res: InlineNode[] = [];
-    let concealed = false;
-    for (const n of nodes) {
-      if (concealed) break;
-      if (n.type === 'text') {
-        const idx = n.text.indexOf('||');
-        if (idx !== -1 && n.text[idx - 1] !== '\\' && !isSpaceChar(n.text[idx + 2]) && idx + 2 < n.text.length) {
-          if (idx > 0) pushInlineText(res, n.text.slice(0, idx));
-          res.push({ type: 'spoiler', children: [{ type: 'text', text: n.text.slice(idx + 2) }] });
-          concealed = true;
-          continue;
-        }
-      }
-      res.push(n);
-    }
-    return res;
-  };
-
   const flattenInlines = (nodes: InlineNode[]) => {
-    for (const n of concealTruncatedSpoiler(stripLinksAndBreaks(nodes))) {
+    for (const n of stripLinksAndBreaks(nodes)) {
       if (n.type === 'text') {
         pushInlineText(out, n.text);
       } else {
@@ -831,7 +856,7 @@ export function parseInlinePreview(text: string): InlineNode[] {
         case 'heading':
           out.push({
             type: 'bold',
-            children: concealTruncatedSpoiler(stripLinksAndBreaks(b.inlines)),
+            children: stripLinksAndBreaks(b.inlines),
           });
           break;
         case 'code_block': {

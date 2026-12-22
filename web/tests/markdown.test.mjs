@@ -185,6 +185,26 @@ test('preserves emails on www subdomains and parses nested bold+italic endings c
 
   const truncatedSpoiler = parseInlinePreview('Intro text ||secret value…');
   assert.equal(truncatedSpoiler.some((c) => c.type === 'spoiler'), true);
+
+  const truncatedFormattedSpoiler = parseInlinePreview('Intro ||**draft code**');
+  assert.deepEqual(truncatedFormattedSpoiler, [
+    { type: 'text', text: 'Intro ' },
+    { type: 'spoiler', children: [{ type: 'text', text: '**draft code**' }] },
+  ]);
+
+  const escapedPipes = parseInlinePreview('Use a\\|\\|b in the example.');
+  assert.deepEqual(escapedPipes, [{ type: 'text', text: 'Use a||b in the example.' }]);
+
+  assert.deepEqual(parseInline('See (example.com/docs)||draft code||'), [
+    { type: 'text', text: 'See (' },
+    {
+      type: 'link',
+      href: 'https://example.com/docs',
+      children: [{ type: 'text', text: 'example.com/docs' }],
+    },
+    { type: 'text', text: ')' },
+    { type: 'spoiler', children: [{ type: 'text', text: 'draft code' }] },
+  ]);
 });
 
 test('handles adversarial long markdown inputs in linear time', () => {
