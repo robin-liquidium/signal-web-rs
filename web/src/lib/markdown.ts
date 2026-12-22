@@ -156,6 +156,7 @@ function findClosingDelimiter(
   const dLen = delim.length;
   let i = fromIdx;
   let innerDoubleOpen = false;
+  let innerSingleOpen = false;
 
   while (i <= limit - dLen) {
     const ch = text[i];
@@ -222,6 +223,17 @@ function findClosingDelimiter(
         }
       }
     }
+    if (dLen === 2 && (delim === '**' || delim === '__') && ch === delim[0] && text[i + 1] !== delim[0]) {
+      const prevSingle = i > fromIdx ? text[i - 1] : undefined;
+      const nextSingle = i + 1 < limit ? text[i + 1] : undefined;
+      if (!innerSingleOpen && nextSingle !== undefined && !isSpaceChar(nextSingle)) {
+        innerSingleOpen = true;
+      } else if (innerSingleOpen && prevSingle !== undefined && !isSpaceChar(prevSingle)) {
+        innerSingleOpen = false;
+      }
+      i++;
+      continue;
+    }
     if (text.startsWith(delim, i)) {
       if (dLen === 1) {
         // Measure the full contiguous delimiter run so nested `**...**` inside `*...*`
@@ -273,35 +285,16 @@ function findClosingDelimiter(
         !isSpaceChar(prev) &&
         (!requireWordBoundary || !isWordChar(next))
       ) {
-        if (dLen === 2 && (delim === '**' || delim === '__') && next === delim[0]) {
-          // For `**Bold and *italic***`, let an unclosed inner single delimiter claim the first char of the triple run.
-          const single = delim[0];
-          const innerSlice = text.slice(fromIdx, i);
-          let openSingle = false;
-          for (let k = 0; k < innerSlice.length; k++) {
-            if (innerSlice[k] === '\\') {
-              k++;
-              continue;
-            }
-            if (innerSlice[k] === single) {
-              const prevSingle = innerSlice[k - 1];
-              const nextSingle = innerSlice[k + 1];
-              if (prevSingle !== single && nextSingle !== single) {
-                if (!openSingle && !isSpaceChar(nextSingle)) {
-                  openSingle = true;
-                } else if (openSingle && !isSpaceChar(prevSingle)) {
-                  openSingle = false;
-                }
-              }
-            }
-          }
-          if (
-            openSingle &&
-            i + dLen < limit &&
-            (!requireWordBoundary || !isWordChar(text[i + dLen + 1]))
-          ) {
-            return i + 1;
-          }
+        if (
+          dLen === 2 &&
+          (delim === '**' || delim === '__') &&
+          next === delim[0] &&
+          innerSingleOpen &&
+          i + dLen < limit &&
+          (!requireWordBoundary || !isWordChar(text[i + dLen + 1]))
+        ) {
+          // For `**Bold and *italic***`, let the open inner single delimiter claim the first char of the run.
+          return i + 1;
         }
         return i;
       }

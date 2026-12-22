@@ -460,6 +460,31 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  const boldCodeItalic = el('body', {}, [
+    el('p', {}, [
+      el('strong', {}, [
+        textNode('start '),
+        el('code', {}, [textNode('*')]),
+        el('em', {}, [textNode('end')]),
+      ]),
+    ]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(boldCodeItalic)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        {
+          type: 'bold',
+          children: [
+            { type: 'text', text: 'start ' },
+            { type: 'code', text: '*' },
+            { type: 'italic', children: [{ type: 'text', text: 'end' }] },
+          ],
+        },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
