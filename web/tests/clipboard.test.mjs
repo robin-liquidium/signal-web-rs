@@ -300,6 +300,27 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
   assert.deepEqual(parseMarkdown(domToMarkdown(adjacentCode)), [
     { type: 'paragraph', inlines: [{ type: 'code', text: 'ab' }] },
   ]);
+
+  const bareUrlBold = el('body', {}, [
+    el('p', {}, [el('strong', {}, [textNode('example.com/_report_.pdf')])]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(bareUrlBold)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        {
+          type: 'bold',
+          children: [
+            {
+              type: 'link',
+              href: 'https://example.com/_report_.pdf',
+              children: [{ type: 'text', text: 'example.com/_report_.pdf' }],
+            },
+          ],
+        },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

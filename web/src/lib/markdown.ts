@@ -923,6 +923,7 @@ export function parseInlinePreview(text: string): InlineNode[] {
             if (idx > 0) appendSpace();
             pushInlineText(out, b.ordered ? `${b.start + idx}. ` : '• ');
             flattenInlines(item.inlines);
+            if (item.children) visitBlocks(item.children);
           });
           break;
         case 'hr':

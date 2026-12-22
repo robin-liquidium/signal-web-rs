@@ -136,6 +136,9 @@ test('parseInlinePreview flattens markdown cleanly without link nodes', () => {
     arr.some((n) => n.type === 'link' || ('children' in n && hasLinks(n.children)));
   assert.equal(hasLinks(nodes), false);
   assert.equal(inlineToPlainText(nodes), 'Plan • Check this doc');
+
+  const nested = parseInlinePreview('- Tasks\n  - Call Alice\n  - Send invoice');
+  assert.equal(inlineToPlainText(nested), '• Tasks • Call Alice • Send invoice');
 });
 
 test('preserves emails on www subdomains and parses nested bold+italic endings cleanly', () => {

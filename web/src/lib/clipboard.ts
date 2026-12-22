@@ -1,4 +1,4 @@
-import { toSafeHref } from './linkify.ts';
+import { linkifyText, toSafeHref } from './linkify.ts';
 import { hasMarkdownFormatting } from './markdown.ts';
 
 const SKIP_TAGS = new Set([
@@ -323,8 +323,6 @@ function extractPreText(node: Node): string {
   return out;
 }
 
-const URL_SPAN_RE = /(?:https?:\/\/[^\s<>"`]+|mailto:[^\s<>"`]+)/gi;
-
 function escapeMarkdownSegment(seg: string): string {
   // Escape backslashes and inline markdown syntax characters while keeping intraword underscores
   // (e.g. `foo_bar_baz`) readable and avoiding double-escaping.
@@ -346,18 +344,8 @@ function escapeRichTextNode(raw: string): string {
   const collapsed = raw.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
   if (!/[\\*~`|_[]/.test(collapsed)) return collapsed;
   let out = '';
-  let cursor = 0;
-  URL_SPAN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = URL_SPAN_RE.exec(collapsed)) !== null) {
-    if (match.index > cursor) {
-      out += escapeMarkdownSegment(collapsed.slice(cursor, match.index));
-    }
-    out += match[0];
-    cursor = match.index + match[0].length;
-  }
-  if (cursor < collapsed.length) {
-    out += escapeMarkdownSegment(collapsed.slice(cursor));
+  for (const seg of linkifyText(collapsed)) {
+    out += seg.href ? seg.text : escapeMarkdownSegment(seg.text);
   }
   return out;
 }
