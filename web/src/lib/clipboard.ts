@@ -220,6 +220,14 @@ function serializeList(el: Element, ordered: boolean, ctx: WalkContext): string 
           }
           continue;
         }
+        if (liEl.tagName === 'PRE' || liEl.tagName === 'BLOCKQUOTE') {
+          flushPending(true);
+          const blockOut = serializeNode(liEl, ctx).trim();
+          if (blockOut) {
+            lines.push('', blockOut, '');
+          }
+          continue;
+        }
         if (
           liEl.tagName === 'INPUT' &&
           (liEl.getAttribute('type') ?? '').toLowerCase() === 'checkbox'
@@ -229,7 +237,20 @@ function serializeList(el: Element, ordered: boolean, ctx: WalkContext): string 
           continue;
         }
       }
-      pendingInline += serializeNode(liChild, ctx);
+      const chunk = serializeNode(liChild, ctx);
+      if (chunk.includes('\uE000CODEBLOCK_')) {
+        const parts = chunk.split(/(\uE000CODEBLOCK_\d+\uE001)/);
+        for (const part of parts) {
+          if (/^\uE000CODEBLOCK_\d+\uE001$/.test(part)) {
+            flushPending(true);
+            lines.push('', part, '');
+          } else {
+            pendingInline += part;
+          }
+        }
+      } else {
+        pendingInline += chunk;
+      }
     }
 
     flushPending(false);
@@ -282,10 +303,11 @@ function extractPreText(node: Node): string {
 
 function serializeNode(node: Node, ctx: WalkContext): string {
   if (node.nodeType === 3) {
-    // Text node
+    // Text node: escape literal backslashes outside preformatted code so paths like
+    // `C:\Users\_archive` or trailing `\` survive Markdown parsing intact.
     const raw = node.nodeValue ?? '';
     if (ctx.inPre) return raw;
-    return raw.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
+    return raw.replace(/\\/g, '\\\\').replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
   }
   if (node.nodeType !== 1) return '';
 

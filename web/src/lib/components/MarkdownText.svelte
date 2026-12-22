@@ -31,7 +31,7 @@
   }
 </script>
 
-{#snippet renderInlines(nodes: InlineNode[], pathPrefix: string)}
+{#snippet renderInlines(nodes: InlineNode[], pathPrefix: string, concealed = false)}
   {#each nodes as node, idx}
     {@const nodeKey = `${pathPrefix}.${idx}`}
     {#if node.type === 'text'}
@@ -41,32 +41,33 @@
     {:else if node.type === 'code'}
       <code class="md-code">{node.text}</code>
     {:else if node.type === 'bold'}
-      <strong>{@render renderInlines(node.children, nodeKey)}</strong>
+      <strong>{@render renderInlines(node.children, nodeKey, concealed)}</strong>
     {:else if node.type === 'italic'}
-      <em>{@render renderInlines(node.children, nodeKey)}</em>
+      <em>{@render renderInlines(node.children, nodeKey, concealed)}</em>
     {:else if node.type === 'strike'}
-      <del>{@render renderInlines(node.children, nodeKey)}</del>
+      <del>{@render renderInlines(node.children, nodeKey, concealed)}</del>
     {:else if node.type === 'spoiler'}
       {#if inline}
         <span class="md-spoiler-inline" aria-label="Spoiler">Spoiler</span>
       {:else}
+        {@const isRevealed = Boolean(revealedSpoilers[nodeKey])}
         <button
           type="button"
           class="md-spoiler"
-          class:revealed={Boolean(revealedSpoilers[nodeKey])}
-          aria-pressed={Boolean(revealedSpoilers[nodeKey])}
-          title={revealedSpoilers[nodeKey] ? 'Hide spoiler' : 'Reveal spoiler'}
+          class:revealed={isRevealed}
+          aria-pressed={isRevealed}
+          title={isRevealed ? 'Hide spoiler' : 'Reveal spoiler'}
           onclick={(e) => {
             e.stopPropagation();
             toggleSpoiler(nodeKey);
           }}
         >
-          <span>{@render renderInlines(node.children, nodeKey)}</span>
+          <span aria-hidden={!isRevealed}>{@render renderInlines(node.children, nodeKey, concealed || !isRevealed)}</span>
         </button>
       {/if}
     {:else if node.type === 'link'}
-      {#if inline}
-        {@render renderInlines(node.children, nodeKey)}
+      {#if inline || concealed}
+        {@render renderInlines(node.children, nodeKey, concealed)}
       {:else}
         <a
           class="msg-link"
@@ -74,7 +75,7 @@
           target="_blank"
           rel="noopener noreferrer"
           onclick={(e) => e.stopPropagation()}
-        >{@render renderInlines(node.children, nodeKey)}</a>
+        >{@render renderInlines(node.children, nodeKey, false)}</a>
       {/if}
     {/if}
   {/each}

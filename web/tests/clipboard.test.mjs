@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { domToMarkdown, extractFormattedPaste } from '../src/lib/clipboard.ts';
+import { inlineToPlainText, parseMarkdown } from '../src/lib/markdown.ts';
 
 // Minimal mock DOM node builders so clipboard HTML->Markdown conversion is unit-tested under Node.
 function textNode(value) {
@@ -190,6 +191,39 @@ test('domToMarkdown preserves bold-inside-italic and document order around neste
     ]),
   ]);
   assert.equal(domToMarkdown(nestedOrder), '- Before\n  - Nested\n  After');
+});
+
+test('domToMarkdown preserves <pre> boundaries inside list items and escapes text backslashes', () => {
+  const listWithCode = el('body', {}, [
+    el('ul', {}, [
+      el('li', {}, [
+        el('p', {}, [textNode('Run this:')]),
+        el('pre', {}, [el('code', { class: 'language-sh' }, [textNode('echo hi')])]),
+      ]),
+      el('li', {}, [textNode('Done')]),
+    ]),
+  ]);
+  const md = domToMarkdown(listWithCode);
+  const blocks = parseMarkdown(md);
+  assert.deepEqual(
+    blocks.map((b) => b.type),
+    ['list', 'code_block', 'list']
+  );
+
+  const backslashHtml = el('body', {}, [
+    el('p', {}, [
+      el('strong', {}, [textNode('C:\\Users\\_archive')]),
+      textNode(' and '),
+      el('strong', {}, [textNode('trailing\\')]),
+    ]),
+  ]);
+  const bsMd = domToMarkdown(backslashHtml);
+  const bsBlocks = parseMarkdown(bsMd);
+  assert.equal(bsBlocks.length, 1);
+  assert.equal(bsBlocks[0].type, 'paragraph');
+  assert.equal(inlineToPlainText(bsBlocks[0].inlines), 'C:\\Users\\_archive and trailing\\');
+  assert.equal(bsBlocks[0].inlines[0].type, 'bold');
+  assert.equal(bsBlocks[0].inlines[2].type, 'bold');
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
