@@ -174,6 +174,42 @@ function findClosingDelimiter(
       continue;
     }
     if (text.startsWith(delim, i)) {
+      if (dLen === 1) {
+        // Measure the full contiguous delimiter run so nested `**...**` inside `*...*`
+        // (e.g. `*italic **middle** end*`) is skipped intact instead of closing `*` on the 2nd `*`.
+        let runEnd = i + 1;
+        while (runEnd < limit && text[runEnd] === delim) runEnd++;
+        const runLen = runEnd - i;
+        const prev = i > fromIdx ? text[i - 1] : undefined;
+        const nextAfterRun = runEnd < limit ? text[runEnd] : undefined;
+        if (runLen === 2) {
+          i = runEnd;
+          continue;
+        }
+        if (runLen >= 3) {
+          if (
+            runLen === 3 &&
+            prev !== undefined &&
+            !isSpaceChar(prev) &&
+            (!requireWordBoundary || !isWordChar(nextAfterRun))
+          ) {
+            // Let inner `**` claim the first two chars and outer `*` close on the 3rd char (`*a **b***`).
+            return i + 2;
+          }
+          i = runEnd;
+          continue;
+        }
+        if (
+          prev !== undefined &&
+          !isSpaceChar(prev) &&
+          (!requireWordBoundary || !isWordChar(nextAfterRun))
+        ) {
+          return i;
+        }
+        i = runEnd;
+        continue;
+      }
+
       const prev = i > fromIdx ? text[i - 1] : undefined;
       const next = i + dLen < limit ? text[i + dLen] : undefined;
       if (
@@ -181,17 +217,6 @@ function findClosingDelimiter(
         !isSpaceChar(prev) &&
         (!requireWordBoundary || !isWordChar(next))
       ) {
-        if (dLen === 1 && next === delim && text[i - 1] !== delim) {
-          const afterDouble = text[i + 2];
-          if (afterDouble === delim) {
-            return i;
-          }
-          const innerClose = text.indexOf(delim + delim, i + 2);
-          if (innerClose !== -1 && innerClose < limit) {
-            i = innerClose + 2;
-            continue;
-          }
-        }
         if (dLen === 2 && (delim === '**' || delim === '__') && next === delim[0]) {
           // For `**Bold and *italic***`, let an unclosed inner single delimiter claim the first char of the triple run.
           const single = delim[0];

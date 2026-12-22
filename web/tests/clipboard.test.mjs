@@ -224,6 +224,12 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
   assert.equal(inlineToPlainText(bsBlocks[0].inlines), 'C:\\Users\\_archive and trailing\\');
   assert.equal(bsBlocks[0].inlines[0].type, 'bold');
   assert.equal(bsBlocks[0].inlines[2].type, 'bold');
+
+  const paddedCode = el('body', {}, [el('p', {}, [el('code', {}, [textNode(' foo ')])])]);
+  const codeBlocks = parseMarkdown(domToMarkdown(paddedCode));
+  assert.deepEqual(codeBlocks, [
+    { type: 'paragraph', inlines: [{ type: 'code', text: ' foo ' }] },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

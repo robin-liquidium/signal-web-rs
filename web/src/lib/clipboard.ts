@@ -132,7 +132,9 @@ function formatInlineCode(raw: string): string {
     }
   }
   const fence = '`'.repeat(maxTicks + 1);
-  const needsSpace = cleaned.startsWith('`') || cleaned.endsWith('`');
+  const hasStrippableEdgeSpaces =
+    cleaned.length >= 2 && cleaned.startsWith(' ') && cleaned.endsWith(' ') && /[^ ]/.test(cleaned);
+  const needsSpace = cleaned.startsWith('`') || cleaned.endsWith('`') || hasStrippableEdgeSpaces;
   return needsSpace ? `${fence} ${cleaned} ${fence}` : `${fence}${cleaned}${fence}`;
 }
 
