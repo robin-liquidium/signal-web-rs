@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, connectEvents } from './lib/api';
-  import { extractDroppedFiles, isFileDrag } from './lib/files';
+  import { extractDroppedFiles, isFileDrag, validateIncomingFiles } from './lib/files';
   import {
     notifySwActiveChat,
     registerServiceWorker,
@@ -429,22 +429,38 @@
     windowDragDepth = 0;
     if (files.length === 0 && skippedDirectories === 0) return;
     if (activeId !== convId) {
+      // Validate before switching chats so rejected drops (folders/empty/oversized) do not clear active staged files.
+      const { added, warnings } = validateIncomingFiles([], files);
+      if (added.length === 0) {
+        const msgs: string[] = [];
+        if (skippedDirectories > 0) {
+          msgs.push(
+            skippedDirectories === 1
+              ? 'Skipped 1 folder (drop individual files instead)'
+              : `Skipped ${skippedDirectories} folders (drop individual files instead)`
+          );
+        }
+        msgs.push(...warnings);
+        if (msgs.length > 0) showToast(msgs.join(' · '), true);
+        return;
+      }
       selectConversation(convId);
     }
     pendingDrop = { id: ++dropSeq, convId, files, skippedDirectories };
   }
 
   function handleWindowDragEnter(e: DragEvent) {
-    if (!canAcceptFileDrop || !isFileDrag(e.dataTransfer)) return;
+    if (!isFileDrag(e.dataTransfer)) return;
     e.preventDefault();
+    if (!canAcceptFileDrop) return;
     windowDragDepth += 1;
   }
 
   function handleWindowDragOver(e: DragEvent) {
-    if (!canAcceptFileDrop || !isFileDrag(e.dataTransfer)) return;
+    if (!isFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = activeConv ? 'copy' : 'none';
+      e.dataTransfer.dropEffect = canAcceptFileDrop && activeConv ? 'copy' : 'none';
     }
   }
 
@@ -454,9 +470,10 @@
   }
 
   function handleWindowDrop(e: DragEvent) {
-    if (!canAcceptFileDrop || !isFileDrag(e.dataTransfer)) return;
+    if (!isFileDrag(e.dataTransfer)) return;
     e.preventDefault();
     windowDragDepth = 0;
+    if (!canAcceptFileDrop) return;
     const { files, skippedDirectories } = extractDroppedFiles(e.dataTransfer);
     if (activeConv) {
       if (files.length > 0 || skippedDirectories > 0) {

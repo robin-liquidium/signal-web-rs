@@ -122,6 +122,21 @@ test('domToMarkdown ignores Google Docs normal-weight <b> wrapper and drops unsa
   assert.equal(domToMarkdown(root), 'Plain **actually bold** click');
 });
 
+test('domToMarkdown preserves whitespace/blank lines inside code blocks and wraps paren URLs', () => {
+  const pyCode = 's = """\nline with trailing spaces   \n\n\n$& kept\n"""';
+  const root = el('body', {}, [
+    el('pre', {}, [el('code', { class: 'language-python' }, [textNode(pyCode)])]),
+    el('p', {}, [
+      textNode('Notes: '),
+      el('a', { href: 'https://example.com/Q4)notes' }, [textNode('Q4 notes')]),
+    ]),
+  ]);
+
+  const md = domToMarkdown(root);
+  assert.ok(md.includes('line with trailing spaces   \n\n\n$& kept'), `code whitespace mutated: ${JSON.stringify(md)}`);
+  assert.ok(md.includes('[Q4 notes](<https://example.com/Q4)notes>)'), `expected angle-bracketed link: ${md}`);
+});
+
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
   const dummyTree = () => el('body', {}, [el('strong', {}, [textNode('hi')])]);
 

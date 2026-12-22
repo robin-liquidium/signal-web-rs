@@ -192,6 +192,36 @@ function findClosingDelimiter(
             continue;
           }
         }
+        if (dLen === 2 && (delim === '**' || delim === '__') && next === delim[0]) {
+          // For `**Bold and *italic***`, let an unclosed inner single delimiter claim the first char of the triple run.
+          const single = delim[0];
+          const innerSlice = text.slice(fromIdx, i);
+          let openSingle = false;
+          for (let k = 0; k < innerSlice.length; k++) {
+            if (innerSlice[k] === '\\') {
+              k++;
+              continue;
+            }
+            if (innerSlice[k] === single) {
+              const prevSingle = innerSlice[k - 1];
+              const nextSingle = innerSlice[k + 1];
+              if (prevSingle !== single && nextSingle !== single) {
+                if (!openSingle && !isSpaceChar(nextSingle)) {
+                  openSingle = true;
+                } else if (openSingle && !isSpaceChar(prevSingle)) {
+                  openSingle = false;
+                }
+              }
+            }
+          }
+          if (
+            openSingle &&
+            i + dLen < limit &&
+            (!requireWordBoundary || !isWordChar(text[i + dLen + 1]))
+          ) {
+            return i + 1;
+          }
+        }
         return i;
       }
     }
@@ -247,16 +277,14 @@ function parseInlineWithProtectedUrls(
       continue;
     }
 
-    // Protect explicit scheme URLs (http://, https://, mailto:) and www. URLs so `_` / `*` / `~` inside URLs are untouched
+    // Protect explicit scheme URLs (http://, https://, mailto:) and clean-boundary www. URLs
+    // so `_` / `*` / `~` inside URLs are untouched, while preserving emails like `sales@www.example.com`.
     if (
-      (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M' || ch === 'w' || ch === 'W') &&
+      (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M') &&
       (i === 0 || !/[a-zA-Z0-9_]/.test(text[i - 1]))
     ) {
       const rest = text.slice(i);
-      const schemeMatch =
-        /^(?:https?:\/\/[^\s<>"`]+|mailto:[^\s<>"`]+|www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+(?:[/?#:][^\s<>"`]*)?)/i.exec(
-          rest
-        );
+      const schemeMatch = /^(?:https?:\/\/[^\s<>"`]+|mailto:[^\s<>"`]+)/i.exec(rest);
       if (schemeMatch) {
         const segs = linkifyText(schemeMatch[0]);
         if (segs.some((s) => s.href)) {
@@ -269,6 +297,29 @@ function parseInlineWithProtectedUrls(
             }
           }
           i += schemeMatch[0].length;
+          continue;
+        }
+      }
+    }
+
+    if (
+      (ch === 'w' || ch === 'W') &&
+      (i === 0 || /[\s([{"'«“‘<—–]/.test(text[i - 1]))
+    ) {
+      const rest = text.slice(i);
+      const wwwMatch = /^www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+(?:[/?#:][^\s<>"`]*)?/i.exec(rest);
+      if (wwwMatch) {
+        const segs = linkifyText(wwwMatch[0]);
+        if (segs.some((s) => s.href)) {
+          flushPlain();
+          for (const seg of segs) {
+            if (seg.href && allowLinks) {
+              out.push({ type: 'link', href: seg.href, children: [{ type: 'text', text: seg.text }] });
+            } else {
+              pushInlineText(out, seg.text);
+            }
+          }
+          i += wwwMatch[0].length;
           continue;
         }
       }

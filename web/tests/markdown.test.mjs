@@ -138,6 +138,38 @@ test('parseInlinePreview flattens markdown cleanly without link nodes', () => {
   assert.equal(inlineToPlainText(nodes), 'Plan • Check this doc');
 });
 
+test('preserves emails on www subdomains and parses nested bold+italic endings cleanly', () => {
+  assert.deepEqual(parseInline('Contact sales@www.example.com for details'), [
+    { type: 'text', text: 'Contact ' },
+    {
+      type: 'link',
+      href: 'mailto:sales@www.example.com',
+      children: [{ type: 'text', text: 'sales@www.example.com' }],
+    },
+    { type: 'text', text: ' for details' },
+  ]);
+
+  assert.deepEqual(parseInline('**Bold and *italic***'), [
+    {
+      type: 'bold',
+      children: [
+        { type: 'text', text: 'Bold and ' },
+        { type: 'italic', children: [{ type: 'text', text: 'italic' }] },
+      ],
+    },
+  ]);
+
+  assert.deepEqual(parseInline('See [Q4](<https://example.com/Q4)notes>)'), [
+    { type: 'text', text: 'See ' },
+    {
+      type: 'link',
+      href: 'https://example.com/Q4)notes',
+      children: [{ type: 'text', text: 'Q4' }],
+      explicit: true,
+    },
+  ]);
+});
+
 test('handles adversarial long markdown inputs in linear time', () => {
   const adversarial = [
     '*'.repeat(40_000),

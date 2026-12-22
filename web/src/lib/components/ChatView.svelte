@@ -276,7 +276,9 @@
     if (sending) return;
     const targetConvId = conversation.id;
     const text = draft.trim();
-    const filesToSend = stagedAttachments.map((s) => s.file);
+    const snapshot = stagedAttachments;
+    const filesToSend = snapshot.map((s) => s.file);
+    const sentIds = new Set(snapshot.map((s) => s.id));
     if (!text && filesToSend.length === 0) return;
 
     sending = true;
@@ -302,7 +304,9 @@
         onMessageSent(res.message, 'new');
         if (conversation.id === targetConvId) {
           draft = '';
-          clearStagedAttachments();
+          const sentItems = stagedAttachments.filter((item) => sentIds.has(item.id));
+          revokeAttachments(sentItems);
+          stagedAttachments = stagedAttachments.filter((item) => !sentIds.has(item.id));
         }
         draftsByConv = { ...draftsByConv, [targetConvId]: '' };
         replyTo = null;

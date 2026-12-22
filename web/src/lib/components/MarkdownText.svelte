@@ -43,7 +43,7 @@
       <del>{@render renderInlines(node.children, nodeKey)}</del>
     {:else if node.type === 'spoiler'}
       {#if inline}
-        <span class="md-spoiler-inline">{@render renderInlines(node.children, nodeKey)}</span>
+        <span class="md-spoiler-inline" aria-label="Spoiler">Spoiler</span>
       {:else}
         <button
           type="button"

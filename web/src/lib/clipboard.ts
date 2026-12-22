@@ -143,6 +143,7 @@ function extractCodeLanguage(el: Element): string | null {
 interface WalkContext {
   listDepth: number;
   inPre: boolean;
+  preservedBlocks: string[];
 }
 
 function serializeChildren(node: Node, ctx: WalkContext): string {
@@ -248,7 +249,9 @@ function serializeNode(node: Node, ctx: WalkContext): string {
   if (tag === 'PRE') {
     const lang = extractCodeLanguage(el);
     const codeText = el.textContent ?? '';
-    return formatCodeBlock(codeText, lang);
+    const token = `\uE000CODEBLOCK_${ctx.preservedBlocks.length}\uE001`;
+    ctx.preservedBlocks.push(formatCodeBlock(codeText, lang));
+    return `\n\n${token}\n\n`;
   }
 
   if (tag === 'CODE') {
@@ -290,7 +293,11 @@ function serializeNode(node: Node, ctx: WalkContext): string {
       return safeHref;
     }
     const escapedLabel = inner.replace(/\[/g, '\\[').replace(/\]/g, '\\]');
-    return `[${escapedLabel}](${safeHref})`;
+    const needsAngle = /[()\s<>]/.test(safeHref);
+    const dest = needsAngle
+      ? `<${safeHref.replace(/</g, '%3C').replace(/>/g, '%3E')}>`
+      : safeHref;
+    return `[${escapedLabel}](${dest})`;
   }
 
   let content = serializeChildren(el, ctx);
@@ -329,8 +336,15 @@ export function cleanConvertedMarkdown(raw: string): string {
  * Converts a parsed HTML DOM root (e.g. `document.body` from `DOMParser`) into clean Markdown.
  */
 export function domToMarkdown(root: Node): string {
-  const raw = serializeChildren(root, { listDepth: 0, inPre: false });
-  return cleanConvertedMarkdown(raw);
+  const ctx: WalkContext = { listDepth: 0, inPre: false, preservedBlocks: [] };
+  const raw = serializeChildren(root, ctx);
+  let cleaned = cleanConvertedMarkdown(raw);
+  for (let idx = 0; idx < ctx.preservedBlocks.length; idx++) {
+    const token = `\uE000CODEBLOCK_${idx}\uE001`;
+    const block = ctx.preservedBlocks[idx].replace(/^\n+|\n+$/g, '');
+    cleaned = cleaned.replace(token, () => block);
+  }
+  return cleaned;
 }
 
 /**
