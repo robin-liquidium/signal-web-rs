@@ -15,6 +15,11 @@
 
   let revealedSpoilers = $state<Record<string, boolean>>({});
 
+  $effect(() => {
+    void text;
+    revealedSpoilers = {};
+  });
+
   let blocks = $derived(inline ? [] : parseMarkdown(text));
   let previewNodes = $derived(inline ? parseInlinePreview(text) : []);
   let isSingleParagraph = $derived(

@@ -195,6 +195,21 @@ test('preserves emails on www subdomains and parses nested bold+italic endings c
   const escapedPipes = parseInlinePreview('Use a\\|\\|b in the example.');
   assert.deepEqual(escapedPipes, [{ type: 'text', text: 'Use a||b in the example.' }]);
 
+  assert.deepEqual(parseInline('Contact john._doe_@example.com or john+_alerts_@example.com'), [
+    { type: 'text', text: 'Contact ' },
+    {
+      type: 'link',
+      href: 'mailto:john._doe_@example.com',
+      children: [{ type: 'text', text: 'john._doe_@example.com' }],
+    },
+    { type: 'text', text: ' or ' },
+    {
+      type: 'link',
+      href: 'mailto:john+_alerts_@example.com',
+      children: [{ type: 'text', text: 'john+_alerts_@example.com' }],
+    },
+  ]);
+
   assert.deepEqual(parseInline('See (example.com/docs)||draft code||'), [
     { type: 'text', text: 'See (' },
     {

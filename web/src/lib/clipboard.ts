@@ -230,6 +230,24 @@ function serializeTable(el: Element, ctx: WalkContext): string {
   return `\n\n${lines.join('\n')}\n\n`;
 }
 
+function extractPreText(node: Node): string {
+  if (node.nodeType === 3) return node.nodeValue ?? '';
+  if (node.nodeType !== 1) return '';
+  const el = node as Element;
+  const tag = el.tagName.toUpperCase();
+  if (SKIP_TAGS.has(tag)) return '';
+  if (tag === 'BR') return '\n';
+
+  let out = '';
+  for (let child = el.firstChild; child; child = child.nextSibling) {
+    out += extractPreText(child);
+  }
+  if ((tag === 'DIV' || tag === 'P') && el.nextSibling && !out.endsWith('\n')) {
+    out += '\n';
+  }
+  return out;
+}
+
 function serializeNode(node: Node, ctx: WalkContext): string {
   if (node.nodeType === 3) {
     // Text node
@@ -248,7 +266,7 @@ function serializeNode(node: Node, ctx: WalkContext): string {
 
   if (tag === 'PRE') {
     const lang = extractCodeLanguage(el);
-    const codeText = el.textContent ?? '';
+    const codeText = extractPreText(el);
     const token = `\uE000CODEBLOCK_${ctx.preservedBlocks.length}\uE001`;
     ctx.preservedBlocks.push(formatCodeBlock(codeText, lang));
     return `\n\n${token}\n\n`;

@@ -160,6 +160,20 @@ test('domToMarkdown preserves blockquote prefix across all lines of a quoted cod
   );
 });
 
+test('domToMarkdown preserves <br> and block line breaks inside pasted <pre> code blocks', () => {
+  const root = el('body', {}, [
+    el('pre', {}, [
+      el('code', { class: 'language-ts' }, [
+        textNode('const a = 1;'),
+        el('br'),
+        textNode('const b = 2;'),
+      ]),
+    ]),
+  ]);
+
+  assert.equal(domToMarkdown(root), '```ts\nconst a = 1;\nconst b = 2;\n```');
+});
+
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
   const dummyTree = () => el('body', {}, [el('strong', {}, [textNode('hi')])]);
 

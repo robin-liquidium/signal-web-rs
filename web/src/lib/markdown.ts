@@ -325,13 +325,30 @@ function parseInlineWithProtectedUrls(
       }
     }
 
-    // Protect bare domains with paths/queries/hashes (e.g. `example.com/_report_.pdf`) so `_`/`*`/`~`
-    // inside the path are not parsed as inline emphasis.
+    // Protect plain email addresses (e.g. `john._doe_@example.com`, `john+_alerts_@example.com`)
+    // and bare domains with paths/queries/hashes (e.g. `example.com/_report_.pdf`) so `_`/`*`/`~`
+    // inside addresses/paths are not parsed as inline emphasis.
     if (
       /[a-z0-9]/i.test(ch) &&
       (i === 0 || /[\s([{"'«“‘<—–]/.test(text[i - 1]))
     ) {
       const rest = text.slice(i);
+      const emailMatch =
+        /^[a-z0-9][a-z0-9._%+'-]{0,63}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,126}/i.exec(rest);
+      if (emailMatch) {
+        const segs = linkifyText(emailMatch[0]);
+        if (segs.length > 0 && segs[0].href) {
+          flushPlain();
+          if (allowLinks) {
+            out.push({ type: 'link', href: segs[0].href, children: [{ type: 'text', text: segs[0].text }] });
+          } else {
+            pushInlineText(out, segs[0].text);
+          }
+          i += segs[0].text.length;
+          continue;
+        }
+      }
+
       const bareMatch =
         /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}[a-z]{2,24}(?::\d+)?[/?#](?:(?!\|\|)[^\s<>"`])*/i.exec(
           rest
