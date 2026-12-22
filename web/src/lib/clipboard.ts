@@ -342,6 +342,13 @@ export function domToMarkdown(root: Node): string {
   for (let idx = 0; idx < ctx.preservedBlocks.length; idx++) {
     const token = `\uE000CODEBLOCK_${idx}\uE001`;
     const block = ctx.preservedBlocks[idx].replace(/^\n+|\n+$/g, '');
+    const prefixedRe = new RegExp(`^([ \\t]*(?:>[ \\t]?)+)${token}$`, 'gm');
+    cleaned = cleaned.replace(prefixedRe, (_match, prefix: string) =>
+      block
+        .split('\n')
+        .map((line) => (line.length > 0 ? `${prefix}${line}` : prefix.trimEnd()))
+        .join('\n')
+    );
     cleaned = cleaned.replace(token, () => block);
   }
   return cleaned;

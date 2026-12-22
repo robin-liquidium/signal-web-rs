@@ -681,7 +681,7 @@
             <span class="banner-label">Replying to {replyTo.is_outgoing ? 'yourself' : replyTo.sender_name || conversation.title}</span>
             <span class="banner-preview">
               {#if replyTo.body}
-                <MarkdownText text={replyTo.body.slice(0, 140)} inline />
+                <MarkdownText text={replyTo.body} inline />
               {:else}
                 Attachment
               {/if}
@@ -701,7 +701,7 @@
             <span class="banner-label">Editing message</span>
             <span class="banner-preview">
               {#if editing.body}
-                <MarkdownText text={editing.body.slice(0, 140)} inline />
+                <MarkdownText text={editing.body} inline />
               {/if}
             </span>
           </div>

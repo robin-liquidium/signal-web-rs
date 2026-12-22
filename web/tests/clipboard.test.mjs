@@ -137,6 +137,29 @@ test('domToMarkdown preserves whitespace/blank lines inside code blocks and wrap
   assert.ok(md.includes('[Q4 notes](<https://example.com/Q4)notes>)'), `expected angle-bracketed link: ${md}`);
 });
 
+test('domToMarkdown preserves blockquote prefix across all lines of a quoted code block', () => {
+  const root = el('body', {}, [
+    el('blockquote', {}, [
+      el('pre', {}, [el('code', { class: 'language-js' }, [textNode('const a = 1;\n\nconst b = 2;')])]),
+    ]),
+    el('p', {}, [textNode('Following paragraph')]),
+  ]);
+
+  const md = domToMarkdown(root);
+  assert.equal(
+    md,
+    [
+      '> ```js',
+      '> const a = 1;',
+      '>',
+      '> const b = 2;',
+      '> ```',
+      '',
+      'Following paragraph',
+    ].join('\n')
+  );
+});
+
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
   const dummyTree = () => el('body', {}, [el('strong', {}, [textNode('hi')])]);
 

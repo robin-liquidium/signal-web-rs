@@ -168,6 +168,23 @@ test('preserves emails on www subdomains and parses nested bold+italic endings c
       explicit: true,
     },
   ]);
+
+  assert.deepEqual(parseInline('Download example.com/_report_.pdf now'), [
+    { type: 'text', text: 'Download ' },
+    {
+      type: 'link',
+      href: 'https://example.com/_report_.pdf',
+      children: [{ type: 'text', text: 'example.com/_report_.pdf' }],
+    },
+    { type: 'text', text: ' now' },
+  ]);
+
+  const headingPreview = parseInlinePreview('# Release ||private notes||');
+  assert.equal(headingPreview[0].type, 'bold');
+  assert.equal(headingPreview[0].children.some((c) => c.type === 'spoiler'), true);
+
+  const truncatedSpoiler = parseInlinePreview('Intro text ||secret value…');
+  assert.equal(truncatedSpoiler.some((c) => c.type === 'spoiler'), true);
 });
 
 test('handles adversarial long markdown inputs in linear time', () => {

@@ -310,16 +310,40 @@ function parseInlineWithProtectedUrls(
       const wwwMatch = /^www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+(?:[/?#:][^\s<>"`]*)?/i.exec(rest);
       if (wwwMatch) {
         const segs = linkifyText(wwwMatch[0]);
-        if (segs.some((s) => s.href)) {
+        if (segs.length > 0 && segs[0].href) {
           flushPlain();
-          for (const seg of segs) {
-            if (seg.href && allowLinks) {
-              out.push({ type: 'link', href: seg.href, children: [{ type: 'text', text: seg.text }] });
-            } else {
-              pushInlineText(out, seg.text);
-            }
+          if (allowLinks) {
+            out.push({ type: 'link', href: segs[0].href, children: [{ type: 'text', text: segs[0].text }] });
+          } else {
+            pushInlineText(out, segs[0].text);
           }
-          i += wwwMatch[0].length;
+          i += segs[0].text.length;
+          continue;
+        }
+      }
+    }
+
+    // Protect bare domains with paths/queries/hashes (e.g. `example.com/_report_.pdf`) so `_`/`*`/`~`
+    // inside the path are not parsed as inline emphasis.
+    if (
+      /[a-z0-9]/i.test(ch) &&
+      (i === 0 || /[\s([{"'«“‘<—–]/.test(text[i - 1]))
+    ) {
+      const rest = text.slice(i);
+      const bareMatch =
+        /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,126}[a-z]{2,24}(?::\d+)?[/?#][^\s<>"`]*/i.exec(
+          rest
+        );
+      if (bareMatch) {
+        const segs = linkifyText(bareMatch[0]);
+        if (segs.length > 0 && segs[0].href) {
+          flushPlain();
+          if (allowLinks) {
+            out.push({ type: 'link', href: segs[0].href, children: [{ type: 'text', text: segs[0].text }] });
+          } else {
+            pushInlineText(out, segs[0].text);
+          }
+          i += segs[0].text.length;
           continue;
         }
       }
@@ -733,6 +757,7 @@ export function inlineToPlainText(nodes: InlineNode[]): string {
 /**
  * Produces single-line inline nodes (without interactive `<a>` tags) suitable for compact previews
  * inside buttons (sidebar conversation list, reply banner, quoted message preview).
+ * Preserves spoilers inside headings and conceals truncated unclosed `||...` spoilers.
  */
 export function parseInlinePreview(text: string): InlineNode[] {
   if (!text) return [];
@@ -746,37 +771,52 @@ export function parseInlinePreview(text: string): InlineNode[] {
     pushInlineText(out, ' ');
   };
 
-  const flattenInlines = (nodes: InlineNode[]) => {
+  const stripLinksAndBreaks = (nodes: InlineNode[]): InlineNode[] => {
+    const res: InlineNode[] = [];
+    for (const c of nodes) {
+      if (c.type === 'link') {
+        res.push(...stripLinksAndBreaks(c.children));
+      } else if (c.type === 'break') {
+        pushInlineText(res, ' ');
+      } else if (
+        c.type === 'bold' ||
+        c.type === 'italic' ||
+        c.type === 'strike' ||
+        c.type === 'spoiler'
+      ) {
+        res.push({ type: c.type, children: stripLinksAndBreaks(c.children) });
+      } else {
+        res.push(c);
+      }
+    }
+    return res;
+  };
+
+  const concealTruncatedSpoiler = (nodes: InlineNode[]): InlineNode[] => {
+    const res: InlineNode[] = [];
+    let concealed = false;
     for (const n of nodes) {
-      switch (n.type) {
-        case 'text':
-          pushInlineText(out, n.text);
-          break;
-        case 'break':
-          appendSpace();
-          break;
-        case 'code':
-          out.push(n);
-          break;
-        case 'link':
-          flattenInlines(n.children);
-          break;
-        case 'bold':
-        case 'italic':
-        case 'strike':
-        case 'spoiler': {
-          const inner: InlineNode[] = [];
-          const collect = (arr: InlineNode[]) => {
-            for (const c of arr) {
-              if (c.type === 'link') collect(c.children);
-              else if (c.type === 'break') pushInlineText(inner, ' ');
-              else inner.push(c);
-            }
-          };
-          collect(n.children);
-          out.push({ type: n.type, children: inner });
-          break;
+      if (concealed) break;
+      if (n.type === 'text') {
+        const idx = n.text.indexOf('||');
+        if (idx !== -1 && n.text[idx - 1] !== '\\' && !isSpaceChar(n.text[idx + 2]) && idx + 2 < n.text.length) {
+          if (idx > 0) pushInlineText(res, n.text.slice(0, idx));
+          res.push({ type: 'spoiler', children: [{ type: 'text', text: n.text.slice(idx + 2) }] });
+          concealed = true;
+          continue;
         }
+      }
+      res.push(n);
+    }
+    return res;
+  };
+
+  const flattenInlines = (nodes: InlineNode[]) => {
+    for (const n of concealTruncatedSpoiler(stripLinksAndBreaks(nodes))) {
+      if (n.type === 'text') {
+        pushInlineText(out, n.text);
+      } else {
+        out.push(n);
       }
     }
   };
@@ -789,7 +829,10 @@ export function parseInlinePreview(text: string): InlineNode[] {
           flattenInlines(b.inlines);
           break;
         case 'heading':
-          out.push({ type: 'bold', children: parseInline(inlineToPlainText(b.inlines), false) });
+          out.push({
+            type: 'bold',
+            children: concealTruncatedSpoiler(stripLinksAndBreaks(b.inlines)),
+          });
           break;
         case 'code_block': {
           const firstLine = b.code.split('\n').find((l) => l.trim().length > 0) ?? b.code;
