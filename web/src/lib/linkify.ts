@@ -185,7 +185,7 @@ function isValidHttpHostname(hostname: string, hasPort = false): boolean {
   );
 }
 
-function toSafeHref(candidate: string): string | null {
+export function toSafeHref(candidate: string): string | null {
   try {
     const url = new URL(candidate);
     if (url.protocol === 'http:' || url.protocol === 'https:') {

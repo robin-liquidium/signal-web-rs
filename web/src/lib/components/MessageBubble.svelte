@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { formatFileSize } from '../files';
   import { senderColor } from '../format';
-  import { linkifyText } from '../linkify';
   import type { Attachment, ChatMessage } from '../types';
+  import MarkdownText from './MarkdownText.svelte';
 
   interface Props {
     message: ChatMessage;
@@ -101,12 +102,6 @@
   function attUrl(att: Attachment) {
     return `/api/attachments/${encodeURIComponent(att.id)}`;
   }
-  function formatSize(bytes: number | null) {
-    if (!bytes) return '';
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
 
   function statusLabel(status: string): string {
     switch (status) {
@@ -132,7 +127,6 @@
     return cap;
   }
 
-  let bodySegments = $derived(message.body ? linkifyText(message.body) : []);
   let hasReactions = $derived(message.reactions.length > 0 && !message.deleted);
   let hasQuote = $derived(
     !message.deleted && Boolean(message.quote_text || message.quote_timestamp_ms !== null)
@@ -215,11 +209,23 @@
             class="quote quote-btn"
             onclick={() => onJumpToQuote(message.quote_timestamp_ms!, message.quote_author_aci)}
           >
-            <div class="quote-text">{message.quote_text || 'Attachment'}</div>
+            <div class="quote-text">
+              {#if message.quote_text}
+                <MarkdownText text={message.quote_text} inline variant={message.is_outgoing ? 'out' : 'in'} />
+              {:else}
+                Attachment
+              {/if}
+            </div>
           </button>
         {:else}
           <div class="quote">
-            <div class="quote-text">{message.quote_text || 'Attachment'}</div>
+            <div class="quote-text">
+              {#if message.quote_text}
+                <MarkdownText text={message.quote_text} inline variant={message.is_outgoing ? 'out' : 'in'} />
+              {:else}
+                Attachment
+              {/if}
+            </div>
           </div>
         {/if}
       {/if}
@@ -284,12 +290,14 @@
                     </svg>
                     <span class="file-name">{att.file_name || 'Attachment'}</span>
                     {#if att.size_bytes}
-                      <span class="file-size">{formatSize(att.size_bytes)}</span>
+                      <span class="file-size">{formatFileSize(att.size_bytes)}</span>
                     {/if}
                   </a>
                 {/if}
                 {#if caption}
-                  <div class="att-caption">{#each linkifyText(caption) as seg}{#if seg.href}<a class="msg-link" href={seg.href} target="_blank" rel="noopener noreferrer">{seg.text}</a>{:else}{seg.text}{/if}{/each}</div>
+                  <div class="att-caption">
+                    <MarkdownText text={caption} variant={message.is_outgoing ? 'out' : 'in'} />
+                  </div>
                 {/if}
               </div>
             {/each}
@@ -298,7 +306,9 @@
 
         {#if message.body}
           <div class="body-row">
-            <span class="body">{#each bodySegments as seg}{#if seg.href}<a class="msg-link" href={seg.href} target="_blank" rel="noopener noreferrer">{seg.text}</a>{:else}{seg.text}{/if}{/each}</span>
+            <div class="body">
+              <MarkdownText text={message.body} variant={message.is_outgoing ? 'out' : 'in'} />
+            </div>
             <span class="meta">
               {#if message.edited}
                 <span class="edited">Edited</span>
@@ -586,30 +596,9 @@
     flex: 1 1 auto;
     min-width: 0;
     max-width: 100%;
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
     font-size: 0.935rem;
     line-height: 1.38;
-  }
-  .msg-link {
-    color: var(--bubble-in-link);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    text-decoration-thickness: 1px;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-  }
-  .msg-link:hover {
-    color: var(--bubble-in-link-hover);
-    text-decoration-thickness: 1.5px;
-  }
-  .bubble.out .msg-link {
-    color: var(--bubble-out-text);
-    text-decoration-color: rgba(255, 255, 255, 0.82);
-  }
-  .bubble.out .msg-link:hover {
-    color: var(--bubble-out-text);
-    text-decoration-color: #ffffff;
   }
   .italic {
     font-style: italic;

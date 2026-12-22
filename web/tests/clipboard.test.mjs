@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { domToMarkdown, extractFormattedPaste } from '../src/lib/clipboard.ts';
+
+// Minimal mock DOM node builders so clipboard HTML->Markdown conversion is unit-tested under Node.
+function textNode(value) {
+  return { nodeType: 3, nodeValue: value, firstChild: null, nextSibling: null };
+}
+
+function el(tag, attrs = {}, children = []) {
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs,
+    children,
+    firstChild: null,
+    nextSibling: null,
+    getAttribute(name) {
+      return attrs[name] ?? null;
+    },
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name);
+    },
+    get textContent() {
+      return children.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+    },
+    querySelector(sel) {
+      const target = sel.toUpperCase();
+      for (const c of children) {
+        if (c.nodeType === 1) {
+          if (c.tagName === target) return c;
+          const nested = c.querySelector(sel);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const target = sel.toUpperCase();
+      const hits = [];
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (c.nodeType === 1) {
+            if (c.tagName === target) hits.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(node);
+      return hits;
+    },
+  };
+  for (let i = 0; i < children.length; i++) {
+    children[i].nextSibling = children[i + 1] ?? null;
+  }
+  node.firstChild = children[0] ?? null;
+  return node;
+}
+
+test('domToMarkdown converts rich HTML headings, emphasis, lists, links, quotes, and code blocks', () => {
+  const root = el('body', {}, [
+    el('h2', {}, [textNode('Summary')]),
+    el('p', {}, [
+      textNode('Check '),
+      el('strong', {}, [textNode('bold')]),
+      textNode(', '),
+      el('em', {}, [textNode('italic')]),
+      textNode(', '),
+      el('del', {}, [textNode('old')]),
+      textNode(', '),
+      el('code', {}, [textNode('npm test')]),
+      textNode(', and '),
+      el('a', { href: 'https://example.com/docs' }, [textNode('the docs')]),
+    ]),
+    el('ul', {}, [
+      el('li', {}, [
+        textNode('Item 1'),
+        el('ul', {}, [el('li', {}, [textNode('Sub-item')])]),
+      ]),
+      el('li', {}, [el('input', { type: 'checkbox', checked: '' }), textNode('Done task')]),
+    ]),
+    el('blockquote', {}, [el('p', {}, [textNode('Quoted line')])]),
+    el('div', {}, [
+      el('button', {}, [textNode('Copy code')]),
+      el('pre', {}, [el('code', { class: 'language-rust' }, [textNode('fn main() {}\n')])]),
+    ]),
+  ]);
+
+  const md = domToMarkdown(root);
+  assert.equal(
+    md,
+    [
+      '## Summary',
+      '',
+      'Check **bold**, *italic*, ~~old~~, `npm test`, and [the docs](https://example.com/docs)',
+      '',
+      '- Item 1',
+      '  - Sub-item',
+      '- [x] Done task',
+      '',
+      '> Quoted line',
+      '',
+      '```rust',
+      'fn main() {}',
+      '```',
+    ].join('\n')
+  );
+});
+
+test('domToMarkdown ignores Google Docs normal-weight <b> wrapper and drops unsafe links', () => {
+  const root = el('body', {}, [
+    el('b', { style: 'font-weight:normal;' }, [
+      el('p', {}, [
+        textNode('Plain '),
+        el('span', { style: 'font-weight:700;' }, [textNode('actually bold')]),
+        textNode(' '),
+        el('a', { href: 'javascript:alert(1)' }, [textNode('click')]),
+      ]),
+    ]),
+  ]);
+
+  assert.equal(domToMarkdown(root), 'Plain **actually bold** click');
+});
+
+test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
+  const dummyTree = () => el('body', {}, [el('strong', {}, [textNode('hi')])]);
+
+  // Plain text already contains markdown -> return null so native plain paste wins
+  assert.equal(extractFormattedPaste('<strong>hi</strong>', '**hi**', dummyTree), null);
+
+  // Code editor monospace wrapper with no semantic tags -> return null
+  assert.equal(
+    extractFormattedPaste(
+      '<div style="font-family: Menlo, monospace;"><span>const x = 1;</span></div>',
+      'const x = 1;',
+      dummyTree
+    ),
+    null
+  );
+
+  // Rich HTML whose plain text lost formatting -> returns converted markdown
+  assert.equal(extractFormattedPaste('<strong>hi</strong>', 'hi', dummyTree), '**hi**');
+});

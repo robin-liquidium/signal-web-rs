@@ -1,33 +1,46 @@
 <script lang="ts">
   import { api } from '../api';
+  import { extractDroppedFiles, isFileDrag } from '../files';
   import type { Conversation, DeviceStatus, SearchHit } from '../types';
   import Avatar from './Avatar.svelte';
+  import MarkdownText from './MarkdownText.svelte';
 
   interface Props {
     conversations: Conversation[];
     activeId: string | null;
     status: DeviceStatus;
     wsConnected: boolean;
+    draggingFiles?: boolean;
     onSelect: (id: string) => void;
     onOpenNewChat: () => void;
     onOpenSettings: () => void;
+    onDropFiles?: (convId: string, files: File[], skippedDirectories: number) => void;
   }
   let {
     conversations,
     activeId,
     status,
     wsConnected,
+    draggingFiles = false,
     onSelect,
     onOpenNewChat,
     onOpenSettings,
+    onDropFiles,
   }: Props = $props();
 
   let query = $state('');
   let showArchived = $state(false);
   let searchHits = $state<SearchHit[]>([]);
   let searching = $state(false);
+  let dropTargetId = $state<string | null>(null);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let searchSeq = 0;
+
+  $effect(() => {
+    if (!draggingFiles) {
+      dropTargetId = null;
+    }
+  });
 
   let filtered = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -160,7 +173,28 @@
         class="conv-row"
         class:active={conv.id === activeId}
         class:unread={conv.unread_count > 0}
+        class:drop-target={dropTargetId === conv.id}
         onclick={() => onSelect(conv.id)}
+        ondragover={(e) => {
+          if (!isFileDrag(e.dataTransfer)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          dropTargetId = conv.id;
+        }}
+        ondragleave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropTargetId === conv.id) {
+            dropTargetId = null;
+          }
+        }}
+        ondrop={(e) => {
+          if (!isFileDrag(e.dataTransfer)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          dropTargetId = null;
+          const { files, skippedDirectories } = extractDroppedFiles(e.dataTransfer);
+          onDropFiles?.(conv.id, files, skippedDirectories);
+        }}
       >
         <Avatar
           conversationId={conv.id}
@@ -182,7 +216,13 @@
           </div>
           <div class="conv-bottom">
             <span class="preview">
-              {conv.last_message_preview || (conv.kind === 'group' ? 'Group chat' : 'No messages yet')}
+              {#if dropTargetId === conv.id}
+                <span class="drop-hint">Drop to attach files…</span>
+              {:else if conv.last_message_preview}
+                <MarkdownText text={conv.last_message_preview} inline />
+              {:else}
+                {conv.kind === 'group' ? 'Group chat' : 'No messages yet'}
+              {/if}
             </span>
             {#if conv.unread_count > 0}
               <span class="badge">{conv.unread_count}</span>
@@ -307,6 +347,14 @@
   }
   .conv-row.active {
     background: var(--bg-active);
+  }
+  .conv-row.drop-target {
+    background: color-mix(in srgb, var(--accent) 18%, var(--bg-hover));
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+  .drop-hint {
+    color: var(--accent);
+    font-weight: 600;
   }
   .conv-body {
     flex: 1;

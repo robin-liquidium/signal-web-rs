@@ -1,0 +1,767 @@
+import { linkifyText, toSafeHref } from './linkify.ts';
+
+export type InlineNode =
+  | { type: 'text'; text: string }
+  | { type: 'break' }
+  | { type: 'code'; text: string }
+  | { type: 'link'; href: string; children: InlineNode[]; explicit?: boolean }
+  | { type: 'bold'; children: InlineNode[] }
+  | { type: 'italic'; children: InlineNode[] }
+  | { type: 'strike'; children: InlineNode[] }
+  | { type: 'spoiler'; children: InlineNode[] };
+
+export interface MarkdownListItem {
+  inlines: InlineNode[];
+  checked?: boolean;
+  children?: MarkdownBlock[];
+}
+
+export type MarkdownBlock =
+  | { type: 'paragraph'; inlines: InlineNode[] }
+  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; inlines: InlineNode[] }
+  | { type: 'code_block'; language: string | null; code: string }
+  | { type: 'blockquote'; blocks: MarkdownBlock[] }
+  | { type: 'list'; ordered: boolean; start: number; items: MarkdownListItem[] }
+  | { type: 'hr' };
+
+const MAX_BLOCK_DEPTH = 4;
+const MAX_INLINE_DEPTH = 6;
+const ESCAPABLE_ASCII = new Set(['\\', '*', '_', '~', '`', '[', ']', '(', ')', '|', '#', '>']);
+
+function isWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return /[a-zA-Z0-9]/.test(ch);
+}
+
+function isSpaceChar(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function pushInlineText(out: InlineNode[], text: string): void {
+  if (!text) return;
+  const last = out[out.length - 1];
+  if (last && last.type === 'text') {
+    last.text += text;
+  } else {
+    out.push({ type: 'text', text });
+  }
+}
+
+function pushLinkifiedText(out: InlineNode[], text: string, allowLinks: boolean): void {
+  if (!text) return;
+  if (!allowLinks) {
+    pushInlineText(out, text);
+    return;
+  }
+  const segs = linkifyText(text);
+  for (const seg of segs) {
+    if (seg.href) {
+      out.push({ type: 'link', href: seg.href, children: [{ type: 'text', text: seg.text }] });
+    } else {
+      pushInlineText(out, seg.text);
+    }
+  }
+}
+
+/**
+ * Finds the end of a balanced parenthesized destination for `[label](url)`,
+ * starting at the opening `(` index. Returns -1 if unterminated or contains raw whitespace/newlines.
+ */
+function findLinkDestinationEnd(text: string, openParenIdx: number): number {
+  let depth = 1;
+  let i = openParenIdx + 1;
+  if (i < text.length && text[i] === '<') {
+    // Angle-bracketed destination: [label](<https://example.com/a b>)
+    const closeAngle = text.indexOf('>', i + 1);
+    if (closeAngle !== -1 && text[closeAngle + 1] === ')') {
+      return closeAngle + 1;
+    }
+    return -1;
+  }
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t') return -1;
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+const MAX_LINK_LABEL_LEN = 1024;
+
+/**
+ * Finds the matching closing `]` for a markdown link label starting at `[` index.
+ * Respects inline code spans and escaped brackets so `[foo `]` bar](url)` works cleanly.
+ * Bounded to `MAX_LINK_LABEL_LEN` characters to guarantee linear-time worst-case behavior.
+ */
+function findLinkLabelEnd(text: string, openBracketIdx: number): number {
+  const maxIdx = Math.min(text.length, openBracketIdx + MAX_LINK_LABEL_LEN);
+  let depth = 1;
+  let i = openBracketIdx + 1;
+  while (i < maxIdx) {
+    const ch = text[i];
+    if (ch === '\n') return -1;
+    if (ch === '\\' && i + 1 < maxIdx) {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let tickLen = 1;
+      while (i + tickLen < maxIdx && text[i + tickLen] === '`') tickLen++;
+      const closeTick = text.indexOf('`'.repeat(tickLen), i + tickLen);
+      if (closeTick !== -1 && closeTick < maxIdx) {
+        i = closeTick + tickLen;
+        continue;
+      }
+      i += tickLen;
+      continue;
+    }
+    if (ch === '[') {
+      depth++;
+    } else if (ch === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Finds a matching inline delimiter (`**`, `__`, `~~`, `||`, `*`, `_`) in linear-bounded scan.
+ * Never crosses newlines so stray markers in one line never swallow an entire message.
+ */
+function findClosingDelimiter(
+  text: string,
+  fromIdx: number,
+  delim: string,
+  requireWordBoundary: boolean,
+  noDelimUntil: Map<string, number>
+): number {
+  const key = requireWordBoundary ? `${delim}:w` : delim;
+  if ((noDelimUntil.get(key) ?? -1) >= fromIdx) {
+    return -1;
+  }
+  const lineEnd = text.indexOf('\n', fromIdx);
+  const limit = lineEnd === -1 ? text.length : lineEnd;
+  const dLen = delim.length;
+  let i = fromIdx;
+
+  while (i <= limit - dLen) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < limit) {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let tickLen = 1;
+      while (i + tickLen < limit && text[i + tickLen] === '`') tickLen++;
+      const closeTick = text.indexOf('`'.repeat(tickLen), i + tickLen);
+      if (closeTick !== -1 && closeTick < limit) {
+        i = closeTick + tickLen;
+        continue;
+      }
+      i += tickLen;
+      continue;
+    }
+    if (text.startsWith(delim, i)) {
+      const prev = i > fromIdx ? text[i - 1] : undefined;
+      const next = i + dLen < limit ? text[i + dLen] : undefined;
+      if (
+        prev !== undefined &&
+        !isSpaceChar(prev) &&
+        (!requireWordBoundary || !isWordChar(next))
+      ) {
+        if (dLen === 1 && next === delim && text[i - 1] !== delim) {
+          const afterDouble = text[i + 2];
+          if (afterDouble === delim) {
+            return i;
+          }
+          const innerClose = text.indexOf(delim + delim, i + 2);
+          if (innerClose !== -1 && innerClose < limit) {
+            i = innerClose + 2;
+            continue;
+          }
+        }
+        return i;
+      }
+    }
+    i++;
+  }
+  noDelimUntil.set(key, limit);
+  return -1;
+}
+
+/**
+ * Protects explicit URLs/emails before inline emphasis parsing so underscores or asterisks
+ * inside URLs (e.g. `https://en.wikipedia.org/wiki/Rust_(programming_language)`) are never mangled.
+ */
+function parseInlineWithProtectedUrls(
+  text: string,
+  depth: number,
+  allowLinks: boolean
+): InlineNode[] {
+  if (!text) return [];
+  if (depth > MAX_INLINE_DEPTH) {
+    const out: InlineNode[] = [];
+    pushLinkifiedText(out, text, allowLinks);
+    return out;
+  }
+
+  const out: InlineNode[] = [];
+  const noDelimUntil = new Map<string, number>();
+  let noCloseBracketUntil = -1;
+  let plainBuf = '';
+  let i = 0;
+
+  const flushPlain = () => {
+    if (!plainBuf) return;
+    pushLinkifiedText(out, plainBuf, allowLinks);
+    plainBuf = '';
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Hard line break inside a paragraph
+    if (ch === '\n') {
+      flushPlain();
+      out.push({ type: 'break' });
+      i++;
+      continue;
+    }
+
+    // Backslash escape for markdown punctuation
+    if (ch === '\\' && i + 1 < text.length && ESCAPABLE_ASCII.has(text[i + 1])) {
+      plainBuf += text[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // Protect explicit scheme URLs (http://, https://, mailto:) and www. URLs so `_` / `*` / `~` inside URLs are untouched
+    if (
+      (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M' || ch === 'w' || ch === 'W') &&
+      (i === 0 || !/[a-zA-Z0-9_]/.test(text[i - 1]))
+    ) {
+      const rest = text.slice(i);
+      const schemeMatch =
+        /^(?:https?:\/\/[^\s<>"`]+|mailto:[^\s<>"`]+|www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+(?:[/?#:][^\s<>"`]*)?)/i.exec(
+          rest
+        );
+      if (schemeMatch) {
+        const segs = linkifyText(schemeMatch[0]);
+        if (segs.some((s) => s.href)) {
+          flushPlain();
+          for (const seg of segs) {
+            if (seg.href && allowLinks) {
+              out.push({ type: 'link', href: seg.href, children: [{ type: 'text', text: seg.text }] });
+            } else {
+              pushInlineText(out, seg.text);
+            }
+          }
+          i += schemeMatch[0].length;
+          continue;
+        }
+      }
+    }
+
+    // Inline code span: `code` or ``code with ` tick``
+    if (ch === '`') {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === '`') tickLen++;
+      const delim = '`'.repeat(tickLen);
+      const lineEnd = text.indexOf('\n', i + tickLen);
+      const searchEnd = lineEnd === -1 ? text.length : lineEnd;
+      let closeIdx = text.indexOf(delim, i + tickLen);
+      // Ensure exact tickLen match at closeIdx
+      while (closeIdx !== -1 && closeIdx < searchEnd) {
+        const beforeOk = text[closeIdx - 1] !== '`';
+        const afterOk = text[closeIdx + tickLen] !== '`';
+        if (beforeOk && afterOk) break;
+        closeIdx = text.indexOf(delim, closeIdx + 1);
+      }
+      if (closeIdx !== -1 && closeIdx < searchEnd && closeIdx > i + tickLen) {
+        let code = text.slice(i + tickLen, closeIdx);
+        // CommonMark rule: strip one leading + trailing space if both present and non-empty
+        if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
+          code = code.slice(1, -1);
+        }
+        flushPlain();
+        out.push({ type: 'code', text: code });
+        i = closeIdx + tickLen;
+        continue;
+      }
+      plainBuf += delim;
+      i += tickLen;
+      continue;
+    }
+
+    // Markdown link: [label](url)
+    if (ch === '[' && i >= noCloseBracketUntil) {
+      const lineEnd = text.indexOf('\n', i + 1);
+      const limit = lineEnd === -1 ? text.length : lineEnd;
+      const firstClose = text.indexOf(']', i + 1);
+      if (firstClose === -1 || firstClose >= limit) {
+        noCloseBracketUntil = limit;
+      } else {
+        const labelEnd = findLinkLabelEnd(text, i);
+        if (labelEnd > i + 1 && text[labelEnd + 1] === '(') {
+          const destEnd = findLinkDestinationEnd(text, labelEnd + 1);
+          if (destEnd !== -1) {
+            const rawLabel = text.slice(i + 1, labelEnd);
+            let rawUrl = text.slice(labelEnd + 2, destEnd).trim();
+            if (rawUrl.startsWith('<') && rawUrl.endsWith('>')) {
+              rawUrl = rawUrl.slice(1, -1).trim();
+            }
+            const href = toSafeHref(rawUrl);
+            if (href) {
+              flushPlain();
+              const children = parseInlineWithProtectedUrls(rawLabel, depth + 1, false);
+              if (allowLinks) {
+                out.push({ type: 'link', href, children, explicit: true });
+              } else {
+                out.push(...children);
+              }
+              i = destEnd + 1;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    // Runs of 4+ identical emphasis chars (e.g. `****`, `~~~~`) are literal text, not nested emphasis.
+    if ((ch === '*' || ch === '_' || ch === '~' || ch === '|') && text.startsWith(ch.repeat(4), i)) {
+      let runEnd = i + 4;
+      while (runEnd < text.length && text[runEnd] === ch) runEnd++;
+      plainBuf += text.slice(i, runEnd);
+      i = runEnd;
+      continue;
+    }
+
+    // Bold + Italic: ***text***
+    if (text.startsWith('***', i) && !isSpaceChar(text[i + 3])) {
+      const closeIdx = findClosingDelimiter(text, i + 3, '***', false, noDelimUntil);
+      if (closeIdx > i + 3) {
+        flushPlain();
+        const inner = parseInlineWithProtectedUrls(text.slice(i + 3, closeIdx), depth + 1, allowLinks);
+        out.push({ type: 'bold', children: [{ type: 'italic', children: inner }] });
+        i = closeIdx + 3;
+        continue;
+      }
+    }
+
+    // Bold: **text** or __text__ (word-boundary guarded for __)
+    if (
+      (text.startsWith('**', i) && !isSpaceChar(text[i + 2])) ||
+      (text.startsWith('__', i) && !isWordChar(text[i - 1]) && !isSpaceChar(text[i + 2]))
+    ) {
+      const delim = text.slice(i, i + 2);
+      const closeIdx = findClosingDelimiter(text, i + 2, delim, delim === '__', noDelimUntil);
+      if (closeIdx > i + 2) {
+        flushPlain();
+        const inner = parseInlineWithProtectedUrls(text.slice(i + 2, closeIdx), depth + 1, allowLinks);
+        out.push({ type: 'bold', children: inner });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Strikethrough: ~~text~~
+    if (text.startsWith('~~', i) && !isSpaceChar(text[i + 2])) {
+      const closeIdx = findClosingDelimiter(text, i + 2, '~~', false, noDelimUntil);
+      if (closeIdx > i + 2) {
+        flushPlain();
+        const inner = parseInlineWithProtectedUrls(text.slice(i + 2, closeIdx), depth + 1, allowLinks);
+        out.push({ type: 'strike', children: inner });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Signal Spoiler: ||text||
+    if (text.startsWith('||', i) && !isSpaceChar(text[i + 2])) {
+      const closeIdx = findClosingDelimiter(text, i + 2, '||', false, noDelimUntil);
+      if (closeIdx > i + 2) {
+        flushPlain();
+        const inner = parseInlineWithProtectedUrls(text.slice(i + 2, closeIdx), depth + 1, allowLinks);
+        out.push({ type: 'spoiler', children: inner });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Italic: *text* or _text_ (word-boundary guarded for _)
+    if (
+      (ch === '*' && text[i + 1] !== '*' && !isSpaceChar(text[i + 1])) ||
+      (ch === '_' && text[i + 1] !== '_' && !isWordChar(text[i - 1]) && !isSpaceChar(text[i + 1]))
+    ) {
+      const closeIdx = findClosingDelimiter(text, i + 1, ch, ch === '_', noDelimUntil);
+      if (closeIdx > i + 1) {
+        flushPlain();
+        const inner = parseInlineWithProtectedUrls(text.slice(i + 1, closeIdx), depth + 1, allowLinks);
+        out.push({ type: 'italic', children: inner });
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    plainBuf += ch;
+    i++;
+  }
+
+  flushPlain();
+  return out;
+}
+
+export function parseInline(text: string, allowLinks = true): InlineNode[] {
+  return parseInlineWithProtectedUrls(text, 0, allowLinks);
+}
+
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)[ \t]*$/;
+const HEADING_RE = /^[ ]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const HR_RE = /^[ ]{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/;
+const BLOCKQUOTE_RE = /^[ ]{0,3}>(?:[ \t]?(.*))?$/;
+const UL_ITEM_RE = /^([ ]*)([-*+])[ \t]+(.*)$/;
+const OL_ITEM_RE = /^([ ]*)(\d{1,9})([.)])[ \t]+(.*)$/;
+const TASK_PREFIX_RE = /^\[([ xX])\][ \t]+(.*)$/;
+
+function isBlockStarter(line: string): boolean {
+  return (
+    FENCE_OPEN_RE.test(line) ||
+    HEADING_RE.test(line) ||
+    HR_RE.test(line) ||
+    BLOCKQUOTE_RE.test(line) ||
+    UL_ITEM_RE.test(line) ||
+    OL_ITEM_RE.test(line)
+  );
+}
+
+function parseBlocks(lines: string[], depth: number): MarkdownBlock[] {
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Blank line separator
+    if (line.trim() === '') {
+      i++;
+      continue;
+    }
+
+    // Fenced code block (``` or ~~~)
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const language = fenceMatch[2] ? fenceMatch[2].trim() : null;
+      const codeLines: string[] = [];
+      let closed = false;
+      let j = i + 1;
+      while (j < lines.length) {
+        const closeLine = lines[j].trim();
+        if (
+          closeLine.length >= fenceLen &&
+          [...closeLine].every((c) => c === fenceChar)
+        ) {
+          closed = true;
+          j++;
+          break;
+        }
+        codeLines.push(lines[j]);
+        j++;
+      }
+      if (closed || codeLines.length > 0) {
+        blocks.push({
+          type: 'code_block',
+          language: language || null,
+          code: codeLines.join('\n'),
+        });
+        i = j;
+        continue;
+      }
+    }
+
+    // ATX Heading (# .. ######)
+    const headingMatch = HEADING_RE.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1].length as 1 | 2 | 3 | 4 | 5 | 6;
+      blocks.push({
+        type: 'heading',
+        level,
+        inlines: parseInline(headingMatch[2].trim()),
+      });
+      i++;
+      continue;
+    }
+
+    // Horizontal rule (---, ***, ___)
+    if (HR_RE.test(line)) {
+      blocks.push({ type: 'hr' });
+      i++;
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (BLOCKQUOTE_RE.test(line) && depth < MAX_BLOCK_DEPTH) {
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const m = BLOCKQUOTE_RE.exec(lines[i]);
+        if (!m) break;
+        quoteLines.push(m[1] ?? '');
+        i++;
+      }
+      blocks.push({
+        type: 'blockquote',
+        blocks: parseBlocks(quoteLines, depth + 1),
+      });
+      continue;
+    }
+
+    // Unordered or ordered list
+    const ulMatch = UL_ITEM_RE.exec(line);
+    const olMatch = !ulMatch ? OL_ITEM_RE.exec(line) : null;
+    if ((ulMatch || olMatch) && depth < MAX_BLOCK_DEPTH) {
+      const ordered = Boolean(olMatch);
+      const baseIndent = (ulMatch ? ulMatch[1] : olMatch![1]).length;
+      const start = olMatch ? Number.parseInt(olMatch[2], 10) : 1;
+      const items: MarkdownListItem[] = [];
+
+      while (i < lines.length) {
+        const cur = lines[i];
+        const m = ordered ? OL_ITEM_RE.exec(cur) : UL_ITEM_RE.exec(cur);
+        if (!m || m[1].length !== baseIndent) break;
+
+        let content = ordered ? m[4] : m[3];
+        let checked: boolean | undefined;
+        if (!ordered) {
+          const taskMatch = TASK_PREFIX_RE.exec(content);
+          if (taskMatch) {
+            checked = taskMatch[1].toLowerCase() === 'x';
+            content = taskMatch[2];
+          }
+        }
+        i++;
+
+        // Collect nested list lines or indented continuation lines
+        const nestedLines: string[] = [];
+        const contLines: string[] = [content];
+        while (i < lines.length) {
+          const next = lines[i];
+          if (next.trim() === '') break;
+          const nextUl = UL_ITEM_RE.exec(next);
+          const nextOl = OL_ITEM_RE.exec(next);
+          const nextListIndent = nextUl ? nextUl[1].length : nextOl ? nextOl[1].length : -1;
+          if (nextListIndent !== -1) {
+            if (nextListIndent > baseIndent) {
+              nestedLines.push(next.slice(Math.min(baseIndent + 2, nextListIndent)));
+              i++;
+              continue;
+            }
+            break;
+          }
+          const leadingSpaces = next.length - next.trimStart().length;
+          if (leadingSpaces >= baseIndent + 2 && !isBlockStarter(next.trimStart())) {
+            if (nestedLines.length > 0) {
+              nestedLines.push(next.slice(baseIndent + 2));
+            } else {
+              contLines.push(next.trim());
+            }
+            i++;
+            continue;
+          }
+          break;
+        }
+
+        const item: MarkdownListItem = {
+          inlines: parseInline(contLines.join('\n')),
+        };
+        if (checked !== undefined) item.checked = checked;
+        if (nestedLines.length > 0) {
+          item.children = parseBlocks(nestedLines, depth + 1);
+        }
+        items.push(item);
+      }
+
+      blocks.push({ type: 'list', ordered, start, items });
+      continue;
+    }
+
+    // Paragraph (absorbs consecutive non-blank, non-block-starter lines)
+    const paraLines: string[] = [line];
+    i++;
+    while (i < lines.length && lines[i].trim() !== '' && !isBlockStarter(lines[i])) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    blocks.push({
+      type: 'paragraph',
+      inlines: parseInline(paraLines.join('\n')),
+    });
+  }
+
+  return blocks;
+}
+
+/**
+ * Parses message text into a declarative Markdown AST.
+ * Never outputs raw HTML; all links are strictly validated via `toSafeHref`.
+ */
+export function parseMarkdown(text: string): MarkdownBlock[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n?/g, '\n');
+  return parseBlocks(normalized.split('\n'), 0);
+}
+
+function hasFormattedInline(nodes: InlineNode[]): boolean {
+  for (const n of nodes) {
+    if (
+      n.type === 'bold' ||
+      n.type === 'italic' ||
+      n.type === 'strike' ||
+      n.type === 'code' ||
+      n.type === 'spoiler'
+    ) {
+      return true;
+    }
+    if (n.type === 'link' && n.explicit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if the message contains actual Markdown formatting constructs
+ * (headings, code blocks, lists, blockquotes, hr, bold, italic, strike, code, spoiler, or markdown links).
+ * Plain text and bare auto-linked URLs return false so the composer preview only opens for formatted text.
+ */
+export function hasMarkdownFormatting(text: string): boolean {
+  if (!text.trim()) return false;
+  const blocks = parseMarkdown(text);
+  for (const b of blocks) {
+    if (b.type !== 'paragraph') return true;
+    if (hasFormattedInline(b.inlines)) return true;
+  }
+  return false;
+}
+
+export function inlineToPlainText(nodes: InlineNode[]): string {
+  let out = '';
+  for (const n of nodes) {
+    switch (n.type) {
+      case 'text':
+      case 'code':
+        out += n.text;
+        break;
+      case 'break':
+        out += ' ';
+        break;
+      case 'link':
+      case 'bold':
+      case 'italic':
+      case 'strike':
+      case 'spoiler':
+        out += inlineToPlainText(n.children);
+        break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Produces single-line inline nodes (without interactive `<a>` tags) suitable for compact previews
+ * inside buttons (sidebar conversation list, reply banner, quoted message preview).
+ */
+export function parseInlinePreview(text: string): InlineNode[] {
+  if (!text) return [];
+  const blocks = parseMarkdown(text);
+  const out: InlineNode[] = [];
+
+  const appendSpace = () => {
+    if (out.length === 0) return;
+    const last = out[out.length - 1];
+    if (last.type === 'text' && last.text.endsWith(' ')) return;
+    pushInlineText(out, ' ');
+  };
+
+  const flattenInlines = (nodes: InlineNode[]) => {
+    for (const n of nodes) {
+      switch (n.type) {
+        case 'text':
+          pushInlineText(out, n.text);
+          break;
+        case 'break':
+          appendSpace();
+          break;
+        case 'code':
+          out.push(n);
+          break;
+        case 'link':
+          flattenInlines(n.children);
+          break;
+        case 'bold':
+        case 'italic':
+        case 'strike':
+        case 'spoiler': {
+          const inner: InlineNode[] = [];
+          const collect = (arr: InlineNode[]) => {
+            for (const c of arr) {
+              if (c.type === 'link') collect(c.children);
+              else if (c.type === 'break') pushInlineText(inner, ' ');
+              else inner.push(c);
+            }
+          };
+          collect(n.children);
+          out.push({ type: n.type, children: inner });
+          break;
+        }
+      }
+    }
+  };
+
+  const visitBlocks = (list: MarkdownBlock[]) => {
+    for (const b of list) {
+      if (out.length > 0) appendSpace();
+      switch (b.type) {
+        case 'paragraph':
+          flattenInlines(b.inlines);
+          break;
+        case 'heading':
+          out.push({ type: 'bold', children: parseInline(inlineToPlainText(b.inlines), false) });
+          break;
+        case 'code_block': {
+          const firstLine = b.code.split('\n').find((l) => l.trim().length > 0) ?? b.code;
+          out.push({ type: 'code', text: firstLine.trim() });
+          break;
+        }
+        case 'blockquote':
+          visitBlocks(b.blocks);
+          break;
+        case 'list':
+          b.items.forEach((item, idx) => {
+            if (idx > 0) appendSpace();
+            pushInlineText(out, b.ordered ? `${b.start + idx}. ` : '• ');
+            flattenInlines(item.inlines);
+          });
+          break;
+        case 'hr':
+          pushInlineText(out, '—');
+          break;
+      }
+    }
+  };
+
+  visitBlocks(blocks);
+  return out;
+}
