@@ -271,6 +271,28 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  const literalPunct = el('body', {}, [
+    el('p', {}, [
+      el('em', {}, [textNode('2*3')]),
+      textNode(' and '),
+      el('strong', {}, [textNode('foo_bar')]),
+      textNode(' and https://en.wikipedia.org/wiki/Rust_(programming_language)'),
+    ]),
+  ]);
+  const lpMd = domToMarkdown(literalPunct);
+  assert.ok(lpMd.includes('**foo_bar**'), `expected readable snake_case: ${lpMd}`);
+  assert.ok(
+    lpMd.includes('https://en.wikipedia.org/wiki/Rust_(programming_language)'),
+    `expected unescaped URL: ${lpMd}`
+  );
+  const lpBlocks = parseMarkdown(lpMd);
+  assert.equal(lpBlocks.length, 1);
+  assert.equal(lpBlocks[0].type, 'paragraph');
+  assert.deepEqual(lpBlocks[0].inlines[0], {
+    type: 'italic',
+    children: [{ type: 'text', text: '2*3' }],
+  });
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

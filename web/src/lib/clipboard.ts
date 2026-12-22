@@ -323,13 +323,52 @@ function extractPreText(node: Node): string {
   return out;
 }
 
+const URL_SPAN_RE = /(?:https?:\/\/[^\s<>"`]+|mailto:[^\s<>"`]+)/gi;
+
+function escapeMarkdownSegment(seg: string): string {
+  // Escape backslashes and inline markdown syntax characters while keeping intraword underscores
+  // (e.g. `foo_bar_baz`) readable and avoiding double-escaping.
+  return seg
+    .replace(/\\/g, '\\\\')
+    .replace(/([*~`])/g, '\\$1')
+    .replace(/\|\|/g, '\\|\\|')
+    .replace(/\[(?=[^\]]*\]\()/g, '\\[')
+    .replace(/_/g, (_m, offset: number, full: string) => {
+      const prev = full[offset - 1];
+      const next = full[offset + 1];
+      // Leave intraword underscores (`foo_bar`) readable; escape boundary underscores (`_foo_`, `__x__`).
+      if (prev && /[a-zA-Z0-9]/.test(prev) && next && /[a-zA-Z0-9]/.test(next)) return '_';
+      return '\\_';
+    });
+}
+
+function escapeRichTextNode(raw: string): string {
+  const collapsed = raw.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
+  if (!/[\\*~`|_[]/.test(collapsed)) return collapsed;
+  let out = '';
+  let cursor = 0;
+  URL_SPAN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_SPAN_RE.exec(collapsed)) !== null) {
+    if (match.index > cursor) {
+      out += escapeMarkdownSegment(collapsed.slice(cursor, match.index));
+    }
+    out += match[0];
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < collapsed.length) {
+    out += escapeMarkdownSegment(collapsed.slice(cursor));
+  }
+  return out;
+}
+
 function serializeNode(node: Node, ctx: WalkContext): string {
   if (node.nodeType === 3) {
-    // Text node: escape literal backslashes outside preformatted code so paths like
-    // `C:\Users\_archive` or trailing `\` survive Markdown parsing intact.
+    // Text node: escape literal backslashes and inline markdown punctuation outside code
+    // so expressions like `<em>2*3</em>` or paths like `C:\Users\_archive` round-trip verbatim.
     const raw = node.nodeValue ?? '';
     if (ctx.inPre) return raw;
-    return raw.replace(/\\/g, '\\\\').replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
+    return escapeRichTextNode(raw);
   }
   if (node.nodeType !== 1) return '';
 
@@ -390,7 +429,7 @@ function serializeNode(node: Node, ctx: WalkContext): string {
     if (!inner || inner === safeHref || `https://${inner}` === safeHref) {
       return safeHref;
     }
-    const escapedLabel = inner.replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+    const escapedLabel = inner.replace(/(?<!\\)([[\]])/g, '\\$1');
     const needsAngle = /[()\s<>]/.test(safeHref);
     const dest = needsAngle
       ? `<${safeHref.replace(/</g, '%3C').replace(/>/g, '%3E')}>`
