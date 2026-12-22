@@ -230,6 +230,27 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
   assert.deepEqual(codeBlocks, [
     { type: 'paragraph', inlines: [{ type: 'code', text: ' foo ' }] },
   ]);
+
+  const listCode = el('body', {}, [
+    el('ul', {}, [el('li', {}, [el('code', {}, [textNode('a  b')])])]),
+  ]);
+  const listCodeBlocks = parseMarkdown(domToMarkdown(listCode));
+  assert.deepEqual(listCodeBlocks, [
+    { type: 'list', ordered: false, start: 1, items: [{ inlines: [{ type: 'code', text: 'a  b' }] }] },
+  ]);
+
+  const adjacentEmStrong = el('body', {}, [
+    el('p', {}, [el('em', {}, [textNode('foo')]), el('strong', {}, [textNode('bar')])]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(adjacentEmStrong)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        { type: 'italic', children: [{ type: 'text', text: 'foo' }] },
+        { type: 'bold', children: [{ type: 'text', text: 'bar' }] },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

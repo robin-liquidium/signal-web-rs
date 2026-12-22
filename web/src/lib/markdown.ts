@@ -155,6 +155,7 @@ function findClosingDelimiter(
   const limit = lineEnd === -1 ? text.length : lineEnd;
   const dLen = delim.length;
   let i = fromIdx;
+  let innerDoubleOpen = false;
 
   while (i <= limit - dLen) {
     const ch = text[i];
@@ -176,25 +177,32 @@ function findClosingDelimiter(
     if (text.startsWith(delim, i)) {
       if (dLen === 1) {
         // Measure the full contiguous delimiter run so nested `**...**` inside `*...*`
-        // (e.g. `*italic **middle** end*`) is skipped intact instead of closing `*` on the 2nd `*`.
+        // (e.g. `*italic **middle** end*`, `*a **b***`) and adjacent `*foo***bar**` all parse accurately.
         let runEnd = i + 1;
         while (runEnd < limit && text[runEnd] === delim) runEnd++;
         const runLen = runEnd - i;
         const prev = i > fromIdx ? text[i - 1] : undefined;
         const nextAfterRun = runEnd < limit ? text[runEnd] : undefined;
         if (runLen === 2) {
+          if (!innerDoubleOpen && nextAfterRun !== undefined && !isSpaceChar(nextAfterRun)) {
+            innerDoubleOpen = true;
+          } else if (innerDoubleOpen && prev !== undefined && !isSpaceChar(prev)) {
+            innerDoubleOpen = false;
+          }
           i = runEnd;
           continue;
         }
         if (runLen >= 3) {
-          if (
-            runLen === 3 &&
-            prev !== undefined &&
-            !isSpaceChar(prev) &&
-            (!requireWordBoundary || !isWordChar(nextAfterRun))
-          ) {
-            // Let inner `**` claim the first two chars and outer `*` close on the 3rd char (`*a **b***`).
-            return i + 2;
+          if (runLen === 3 && prev !== undefined && !isSpaceChar(prev)) {
+            if (innerDoubleOpen) {
+              if (!requireWordBoundary || !isWordChar(nextAfterRun)) {
+                // Close inner `**` on the first two chars and outer `*` on the 3rd (`*a **b***`).
+                return i + 2;
+              }
+            } else if (!requireWordBoundary || !isWordChar(text[i + 1])) {
+              // No inner `**` open: close outer `*` on the 1st char so adjacent `**bar**` parses (`*foo***bar**`).
+              return i;
+            }
           }
           i = runEnd;
           continue;
@@ -441,6 +449,7 @@ function parseInlineWithProtectedUrls(
             if (rawUrl.startsWith('<') && rawUrl.endsWith('>')) {
               rawUrl = rawUrl.slice(1, -1).trim();
             }
+            rawUrl = rawUrl.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1');
             const href = toSafeHref(rawUrl);
             if (href) {
               flushPlain();
