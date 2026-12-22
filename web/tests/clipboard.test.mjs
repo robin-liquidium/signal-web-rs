@@ -387,6 +387,23 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  const nestedSameBold = el('body', {}, [
+    el('p', {}, [
+      el('strong', {}, [
+        el('strong', {}, [textNode('first')]),
+        textNode(' middle '),
+        el('strong', {}, [textNode('last')]),
+      ]),
+    ]),
+  ]);
+  assert.equal(domToMarkdown(nestedSameBold), '**first middle last**');
+  assert.deepEqual(parseMarkdown(domToMarkdown(nestedSameBold)), [
+    {
+      type: 'paragraph',
+      inlines: [{ type: 'bold', children: [{ type: 'text', text: 'first middle last' }] }],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

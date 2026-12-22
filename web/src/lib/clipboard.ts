@@ -83,29 +83,12 @@ function countEdgeRun(str: string, ch: string, fromEnd: boolean): number {
   return count;
 }
 
-function alreadyWrapped(core: string, marker: string): boolean {
-  if (core.length <= marker.length * 2) return false;
-  if (marker === '*') {
-    const leadRun = countEdgeRun(core, '*', false);
-    const trailRun = countEdgeRun(core, '*', true);
-    // Avoid double-wrapping `*x*` or `***x***`, while still wrapping bold `**x**` -> `***x***`.
-    return (leadRun === 1 && trailRun === 1) || (leadRun >= 3 && trailRun >= 3);
-  }
-  if (marker === '**') {
-    return countEdgeRun(core, '*', false) >= 2 && countEdgeRun(core, '*', true) >= 2;
-  }
-  return core.startsWith(marker) && core.endsWith(marker);
-}
-
 function wrapSingleLine(content: string, marker: string): string {
   if (!content.trim()) return content;
   const lead = /^\s*/.exec(content)?.[0] ?? '';
   const trail = /\s*$/.exec(content)?.[0] ?? '';
   const core = content.slice(lead.length, content.length - trail.length);
   if (!core) return content;
-  if (alreadyWrapped(core, marker)) {
-    return content;
-  }
   return `${lead}${marker}${core}${marker}${trail}`;
 }
 
@@ -169,6 +152,9 @@ function extractCodeLanguage(el: Element): string | null {
 interface WalkContext {
   listDepth: number;
   inPre: boolean;
+  inBold: boolean;
+  inItalic: boolean;
+  inStrike: boolean;
   preservedBlocks: string[];
   preservedInline: string[];
 }
@@ -437,16 +423,32 @@ function serializeNode(node: Node, ctx: WalkContext): string {
     return `[${escapedLabel}](${dest})`;
   }
 
-  let content = serializeChildren(el, ctx);
-
-  // Inline semantic tags & Google Docs / rich-editor style attributes
+  // Inline semantic tags & Google Docs / rich-editor style attributes.
+  // Track inherited emphasis in WalkContext so nested identical spans never emit duplicate markers
+  // and outer wrappers like `<strong><strong>a</strong> b <strong>c</strong></strong>` stay intact.
   const isBold = (tag === 'STRONG' || (tag === 'B' && !hasExplicitNormalWeight(el))) || hasBoldStyle(el);
   const isItalic = tag === 'EM' || tag === 'I' || hasItalicStyle(el);
   const isStrike = tag === 'DEL' || tag === 'S' || tag === 'STRIKE' || hasStrikeStyle(el);
 
-  if (isStrike) content = wrapInline(content, '~~');
-  if (isItalic) content = wrapInline(content, '*');
-  if (isBold) content = wrapInline(content, '**');
+  const applyBold = isBold && !ctx.inBold;
+  const applyItalic = isItalic && !ctx.inItalic;
+  const applyStrike = isStrike && !ctx.inStrike;
+
+  const childCtx: WalkContext =
+    applyBold || applyItalic || applyStrike
+      ? {
+          ...ctx,
+          inBold: ctx.inBold || applyBold,
+          inItalic: ctx.inItalic || applyItalic,
+          inStrike: ctx.inStrike || applyStrike,
+        }
+      : ctx;
+
+  let content = serializeChildren(el, childCtx);
+
+  if (applyStrike) content = wrapInline(content, '~~');
+  if (applyItalic) content = wrapInline(content, '*');
+  if (applyBold) content = wrapInline(content, '**');
 
   if (tag === 'P') {
     const trimmed = content.trim();
@@ -476,6 +478,9 @@ export function domToMarkdown(root: Node): string {
   const ctx: WalkContext = {
     listDepth: 0,
     inPre: false,
+    inBold: false,
+    inItalic: false,
+    inStrike: false,
     preservedBlocks: [],
     preservedInline: [],
   };
