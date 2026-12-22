@@ -321,6 +321,31 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  const boldBothEnds = el('body', {}, [
+    el('p', {}, [
+      el('strong', {}, [
+        el('em', {}, [textNode('first')]),
+        textNode(' middle '),
+        el('em', {}, [textNode('last')]),
+      ]),
+    ]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(boldBothEnds)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        {
+          type: 'bold',
+          children: [
+            { type: 'italic', children: [{ type: 'text', text: 'first' }] },
+            { type: 'text', text: ' middle ' },
+            { type: 'italic', children: [{ type: 'text', text: 'last' }] },
+          ],
+        },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

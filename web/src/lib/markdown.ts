@@ -476,19 +476,37 @@ function parseInlineWithProtectedUrls(
       continue;
     }
 
-    // Bold + Italic: ***text***
+    // Triple-star opener (`***`): resolve bold (`**`) and italic (`*`) independently so
+    // `***both***`, `***first* middle *last***`, `***first* middle**`, and `***bold** tail*`
+    // all nest accurately without collapsing intermediate spans.
     if (text.startsWith('***', i) && !isSpaceChar(text[i + 3])) {
-      const closeIdx = findClosingDelimiter(text, i + 3, '***', false, noDelimUntil);
-      if (closeIdx > i + 3) {
+      const doubleClose = findClosingDelimiter(text, i + 2, '**', false, noDelimUntil);
+      const innerHasClosingStar =
+        doubleClose > i + 3 &&
+        (text[doubleClose - 1] === '*' || text.slice(i + 3, doubleClose).includes('*'));
+      if (doubleClose > i + 2 && innerHasClosingStar) {
         flushPlain();
         const inner = parseInlineWithProtectedUrls(
-          text.slice(i + 3, closeIdx),
+          text.slice(i + 2, doubleClose),
           depth + 1,
           allowLinks,
           concealUnclosedSpoilers
         );
-        out.push({ type: 'bold', children: [{ type: 'italic', children: inner }] });
-        i = closeIdx + 3;
+        out.push({ type: 'bold', children: inner });
+        i = doubleClose + 2;
+        continue;
+      }
+      const singleClose = findClosingDelimiter(text, i + 1, '*', false, noDelimUntil);
+      if (singleClose > i + 1) {
+        flushPlain();
+        const inner = parseInlineWithProtectedUrls(
+          text.slice(i + 1, singleClose),
+          depth + 1,
+          allowLinks,
+          concealUnclosedSpoilers
+        );
+        out.push({ type: 'italic', children: inner });
+        i = singleClose + 1;
         continue;
       }
     }
