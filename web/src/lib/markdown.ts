@@ -175,7 +175,9 @@ function findClosingDelimiter(
       continue;
     }
     // Skip interior punctuation inside scheme URLs (e.g. `*https://example.com/a*b*`)
-    // while leaving any trailing closing delimiter attached to the end of the URL intact.
+    // while preserving closing emphasis delimiters even when followed by sentence punctuation
+    // or unmatched closing brackets (e.g. `**https://example.com**.`, `(*https://example.com*)`,
+    // `**[docs](https://example.com)**.`).
     if (
       (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M') &&
       (i === fromIdx || !/[a-zA-Z0-9_]/.test(text[i - 1]))
@@ -184,9 +186,35 @@ function findClosingDelimiter(
         text.slice(i, limit)
       );
       if (urlMatch) {
-        let urlLen = urlMatch[0].length;
-        while (urlLen > 0 && text[i + urlLen - 1] === delim[0]) {
-          urlLen--;
+        const rawUrl = urlMatch[0];
+        let urlLen = rawUrl.length;
+        const bracketCounts: Record<string, number> = {};
+        for (let k = 0; k < urlLen; k++) {
+          const c = rawUrl[k];
+          if (c === '(' || c === ')' || c === '[' || c === ']' || c === '{' || c === '}' || c === '<' || c === '>') {
+            bracketCounts[c] = (bracketCounts[c] ?? 0) + 1;
+          }
+        }
+        let trimmed = true;
+        while (trimmed && urlLen > 0) {
+          trimmed = false;
+          while (urlLen > 0 && /[.,;:!?'"”’»›…]/.test(rawUrl[urlLen - 1])) {
+            urlLen--;
+            trimmed = true;
+          }
+          while (urlLen > 0 && rawUrl[urlLen - 1] === delim[0]) {
+            urlLen--;
+            trimmed = true;
+          }
+          if (urlLen > 0) {
+            const last = rawUrl[urlLen - 1];
+            const opener = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : last === '>' ? '<' : '';
+            if (opener && (bracketCounts[last] ?? 0) > (bracketCounts[opener] ?? 0)) {
+              bracketCounts[last]--;
+              urlLen--;
+              trimmed = true;
+            }
+          }
         }
         if (urlLen > 0) {
           i += urlLen;

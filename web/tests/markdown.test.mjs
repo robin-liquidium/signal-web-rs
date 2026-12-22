@@ -228,6 +228,50 @@ test('preserves emails on www subdomains and parses nested bold+italic endings c
     },
   ]);
 
+  assert.deepEqual(parseInline('**https://example.com**.'), [
+    {
+      type: 'bold',
+      children: [
+        {
+          type: 'link',
+          href: 'https://example.com/',
+          children: [{ type: 'text', text: 'https://example.com' }],
+        },
+      ],
+    },
+    { type: 'text', text: '.' },
+  ]);
+
+  assert.deepEqual(parseInline('(*https://example.com*)'), [
+    { type: 'text', text: '(' },
+    {
+      type: 'italic',
+      children: [
+        {
+          type: 'link',
+          href: 'https://example.com/',
+          children: [{ type: 'text', text: 'https://example.com' }],
+        },
+      ],
+    },
+    { type: 'text', text: ')' },
+  ]);
+
+  assert.deepEqual(parseInline('**[docs](https://example.com)**.'), [
+    {
+      type: 'bold',
+      children: [
+        {
+          type: 'link',
+          href: 'https://example.com/',
+          children: [{ type: 'text', text: 'docs' }],
+          explicit: true,
+        },
+      ],
+    },
+    { type: 'text', text: '.' },
+  ]);
+
   assert.deepEqual(parseInline('See [Q4](<https://example.com/Q4)notes>)'), [
     { type: 'text', text: 'See ' },
     {
