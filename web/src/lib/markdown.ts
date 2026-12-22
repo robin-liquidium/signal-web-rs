@@ -241,14 +241,14 @@ function findClosingDelimiter(
           continue;
         }
         if (runLen >= 3) {
-          if (runLen === 3 && prev !== undefined && !isSpaceChar(prev)) {
+          if (prev !== undefined && !isSpaceChar(prev)) {
             if (innerDoubleOpen) {
-              if (!requireWordBoundary || !isWordChar(nextAfterRun)) {
-                // Close inner `**` on the first two chars and outer `*` on the 3rd (`*a **b***`).
+              if (!requireWordBoundary || !isWordChar(text[i + 3])) {
+                // Close inner `**` on the first two chars and outer `*` on the 3rd (`*a **b***`, `*a**b******c*d**`).
                 return i + 2;
               }
             } else if (!requireWordBoundary || !isWordChar(text[i + 1])) {
-              // No inner `**` open: close outer `*` on the 1st char so adjacent `**bar**` parses (`*foo***bar**`).
+              // No inner `**` open: close outer `*` on the 1st char so adjacent `**bar**` / `***bar***` parses.
               return i;
             }
           }

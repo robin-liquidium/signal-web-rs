@@ -404,6 +404,62 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       inlines: [{ type: 'bold', children: [{ type: 'text', text: 'first middle last' }] }],
     },
   ]);
+
+  const mixedNested1 = el('body', {}, [
+    el('p', {}, [
+      el('strong', {}, [textNode('one'), el('em', {}, [textNode('two')])]),
+      el('em', {}, [el('strong', {}, [textNode('three')]), textNode('four')]),
+    ]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(mixedNested1)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        {
+          type: 'bold',
+          children: [
+            { type: 'text', text: 'one' },
+            { type: 'italic', children: [{ type: 'text', text: 'two' }] },
+          ],
+        },
+        {
+          type: 'italic',
+          children: [
+            { type: 'bold', children: [{ type: 'text', text: 'three' }] },
+            { type: 'text', text: 'four' },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  const mixedNested2 = el('body', {}, [
+    el('p', {}, [
+      el('em', {}, [textNode('one'), el('strong', {}, [textNode('two')])]),
+      el('strong', {}, [el('em', {}, [textNode('three')]), textNode('four')]),
+    ]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(mixedNested2)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        {
+          type: 'italic',
+          children: [
+            { type: 'text', text: 'one' },
+            { type: 'bold', children: [{ type: 'text', text: 'two' }] },
+          ],
+        },
+        {
+          type: 'bold',
+          children: [
+            { type: 'italic', children: [{ type: 'text', text: 'three' }] },
+            { type: 'text', text: 'four' },
+          ],
+        },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

@@ -177,7 +177,7 @@ function appendSerialized(acc: string, next: string): string {
     if (
       endRun > 0 &&
       endRun === startRun &&
-      (ch === '*' ? endRun <= 3 : endRun === 2) &&
+      (ch === '*' ? endRun <= 2 : endRun === 2) &&
       !isEscapedAt(acc, acc.length - endRun)
     ) {
       const before = acc[acc.length - endRun - 1];
