@@ -1,10 +1,37 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
   import { api } from '../api';
+  import { extractFormattedPaste } from '../clipboard';
+  import {
+    MAX_ATTACHMENTS,
+    extractDroppedFiles,
+    formatFileSize,
+    isFileDrag,
+    isPreviewableImage,
+    stagedFileKind,
+    validateIncomingFiles,
+    type StagedFileKind,
+  } from '../files';
   import { formatDayLabel, sameCalendarDay } from '../format';
+  import { hasMarkdownFormatting } from '../markdown';
   import type { ChatMessage, Conversation } from '../types';
   import Avatar from './Avatar.svelte';
+  import MarkdownText from './MarkdownText.svelte';
   import MessageBubble from './MessageBubble.svelte';
+
+  export interface IncomingDropBatch {
+    id: number;
+    convId: string;
+    files: File[];
+    skippedDirectories: number;
+  }
+
+  interface StagedAttachment {
+    id: string;
+    file: File;
+    previewUrl: string | null;
+    kind: StagedFileKind;
+  }
 
   interface Props {
     conversation: Conversation;
@@ -13,11 +40,16 @@
     hasMore: boolean;
     loadingOlder: boolean;
     typingSenders: string[];
+    windowDraggingFiles?: boolean;
+    incomingDrop?: IncomingDropBatch | null;
     onBack: () => void;
     onLoadOlder: () => void;
     onMessageSent: (msg: ChatMessage, kind: 'new' | 'updated') => void;
     onToast: (msg: string, isError?: boolean) => void;
     onConversationChanged: (conv: Conversation) => void;
+    onDropConsumed?: (id: number) => void;
+    onDragEnded?: () => void;
+    onSendingChange?: (sending: boolean) => void;
   }
   let {
     conversation,
@@ -26,24 +58,32 @@
     hasMore,
     loadingOlder,
     typingSenders,
+    windowDraggingFiles = false,
+    incomingDrop = null,
     onBack,
     onLoadOlder,
     onMessageSent,
     onToast,
     onConversationChanged,
+    onDropConsumed,
+    onDragEnded,
+    onSendingChange,
   }: Props = $props();
 
   let draftsByConv = $state<Record<string, string>>({});
   let draft = $state('');
   let sending = $state(false);
-  let stagedFiles = $state<File[]>([]);
+  let stagedAttachments = $state<StagedAttachment[]>([]);
   let replyTo = $state<ChatMessage | null>(null);
   let editing = $state<ChatMessage | null>(null);
-  let dragOver = $state(false);
+  let paneDragDepth = $state(0);
+  let previewHidden = $state(false);
   let lightbox = $state<{ url: string; alt: string } | null>(null);
   let openPopover = $state<{ id: string; kind: 'react' | 'more' } | null>(null);
   let highlightedMsgId = $state<string | null>(null);
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let stagedSeq = 0;
+  let lastHandledDropId = 0;
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
@@ -56,6 +96,65 @@
   let typingSentAt = 0;
 
   const GROUP_WINDOW_MS = 3 * 60 * 1000;
+
+  function revokeAttachments(items: StagedAttachment[]) {
+    for (const item of items) {
+      if (item.previewUrl) {
+        if (lightbox?.url === item.previewUrl) lightbox = null;
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    }
+  }
+
+  function clearStagedAttachments() {
+    revokeAttachments(stagedAttachments);
+    stagedAttachments = [];
+  }
+
+  function removeStagedAttachment(id: string) {
+    const target = stagedAttachments.find((item) => item.id === id);
+    if (target) revokeAttachments([target]);
+    stagedAttachments = stagedAttachments.filter((item) => item.id !== id);
+  }
+
+  function stageIncomingFiles(incoming: File[], skippedDirectories = 0) {
+    if (editing) {
+      onToast('Finish or cancel editing before attaching files', true);
+      return;
+    }
+
+    const warnings: string[] = [];
+    if (skippedDirectories > 0) {
+      warnings.push(
+        skippedDirectories === 1
+          ? 'Skipped 1 folder (drop individual files instead)'
+          : `Skipped ${skippedDirectories} folders (drop individual files instead)`
+      );
+    }
+
+    const { added, warnings: validationWarnings } = validateIncomingFiles(
+      stagedAttachments.map((s) => s.file),
+      incoming
+    );
+    warnings.push(...validationWarnings);
+
+    if (added.length > 0) {
+      const nextItems: StagedAttachment[] = added.map((file) => ({
+        id: `staged-${++stagedSeq}`,
+        file,
+        previewUrl: isPreviewableImage(file) ? URL.createObjectURL(file) : null,
+        kind: stagedFileKind(file),
+      }));
+      stagedAttachments = [...stagedAttachments, ...nextItems];
+      tick().then(() => textareaEl?.focus());
+    } else if (warnings.length === 0 && incoming.length === 0 && skippedDirectories === 0) {
+      return;
+    }
+
+    if (warnings.length > 0) {
+      onToast(warnings.join(' · '), added.length === 0);
+    }
+  }
 
   function canGroup(a: ChatMessage | undefined, b: ChatMessage | undefined): boolean {
     if (!a || !b) return false;
@@ -98,7 +197,9 @@
         draft = draftsByConv[convId] ?? '';
         replyTo = null;
         editing = null;
-        stagedFiles = [];
+        clearStagedAttachments();
+        paneDragDepth = 0;
+        previewHidden = false;
         openPopover = null;
         highlightedMsgId = null;
         if (highlightTimer) {
@@ -157,11 +258,30 @@
     }
   });
 
+  $effect(() => {
+    const drop = incomingDrop;
+    if (!drop || drop.id === lastHandledDropId || drop.convId !== conversation.id) return;
+    lastHandledDropId = drop.id;
+    untrack(() => {
+      stageIncomingFiles(drop.files, drop.skippedDirectories);
+      onDropConsumed?.(drop.id);
+    });
+  });
+
+  $effect(() => {
+    if (!draft.trim()) {
+      previewHidden = false;
+    }
+  });
+
   async function submit() {
     if (sending) return;
     const targetConvId = conversation.id;
     const text = draft.trim();
-    if (!text && stagedFiles.length === 0) return;
+    const snapshot = stagedAttachments;
+    const filesToSend = snapshot.map((s) => s.file);
+    const sentIds = new Set(snapshot.map((s) => s.id));
+    if (!text && filesToSend.length === 0) return;
 
     sending = true;
     try {
@@ -181,13 +301,17 @@
                 text: replyTo.body,
               }
             : null,
-          files: stagedFiles,
+          files: filesToSend,
         });
         onMessageSent(res.message, 'new');
-        if (conversation.id === targetConvId) draft = '';
+        if (conversation.id === targetConvId) {
+          draft = '';
+          const sentItems = stagedAttachments.filter((item) => sentIds.has(item.id));
+          revokeAttachments(sentItems);
+          stagedAttachments = stagedAttachments.filter((item) => !sentIds.has(item.id));
+        }
         draftsByConv = { ...draftsByConv, [targetConvId]: '' };
         replyTo = null;
-        stagedFiles = [];
       }
       await tick();
       resizeTextarea();
@@ -212,19 +336,98 @@
     }
   }
 
+  function insertIntoDraft(inserted: string) {
+    if (!textareaEl) {
+      draft = draft ? `${draft}${inserted}` : inserted;
+      return;
+    }
+    textareaEl.focus();
+    const start = textareaEl.selectionStart ?? draft.length;
+    const end = textareaEl.selectionEnd ?? start;
+    const expected = draft.slice(0, start) + inserted + draft.slice(end);
+    let insertedViaExec = false;
+    try {
+      insertedViaExec =
+        typeof document.execCommand === 'function' &&
+        document.execCommand('insertText', false, inserted) &&
+        textareaEl.value === expected;
+    } catch {
+      insertedViaExec = false;
+    }
+    if (insertedViaExec) {
+      draft = textareaEl.value;
+      tick().then(resizeTextarea);
+      return;
+    }
+    draft = expected;
+    const nextPos = start + inserted.length;
+    tick().then(() => {
+      if (textareaEl) {
+        textareaEl.selectionStart = nextPos;
+        textareaEl.selectionEnd = nextPos;
+      }
+      resizeTextarea();
+    });
+  }
+
   function onPaste(e: ClipboardEvent) {
-    const items = e.clipboardData?.files;
-    if (items && items.length > 0) {
-      stagedFiles = [...stagedFiles, ...Array.from(items)];
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    const files = dt.files ? Array.from(dt.files) : [];
+    const plain = dt.getData('text/plain');
+    if (files.length > 0) {
+      if (!plain) e.preventDefault();
+      stageIncomingFiles(files, 0);
+      return;
+    }
+
+    const html = dt.getData('text/html');
+    const converted = extractFormattedPaste(html, plain);
+    if (converted !== null) {
+      e.preventDefault();
+      previewHidden = false;
+      insertIntoDraft(converted);
+      return;
+    }
+
+    if (plain && hasMarkdownFormatting(plain)) {
+      previewHidden = false;
     }
   }
 
-  function onDrop(e: DragEvent) {
+  function onPaneDragEnter(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
     e.preventDefault();
-    dragOver = false;
-    if (e.dataTransfer?.files?.length) {
-      stagedFiles = [...stagedFiles, ...Array.from(e.dataTransfer.files)];
+    paneDragDepth += 1;
+  }
+
+  $effect(() => {
+    onSendingChange?.(sending);
+  });
+
+  function onPaneDragOver(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = editing ? 'none' : 'copy';
     }
+  }
+
+  function onPaneDragLeave(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    paneDragDepth = Math.max(0, paneDragDepth - 1);
+  }
+
+  function onDrop(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    paneDragDepth = 0;
+    onDragEnded?.();
+    const { files, skippedDirectories } = extractDroppedFiles(e.dataTransfer);
+    stageIncomingFiles(files, skippedDirectories);
   }
 
   async function handleReact(msg: ChatMessage, emoji: string, remove: boolean) {
@@ -295,14 +498,28 @@
 
   onDestroy(() => {
     if (highlightTimer) clearTimeout(highlightTimer);
+    onSendingChange?.(false);
+    revokeAttachments(stagedAttachments);
   });
 
-  let canSend = $derived(!sending && (Boolean(draft.trim()) || stagedFiles.length > 0));
+  let showDropOverlay = $derived(paneDragDepth > 0 || windowDraggingFiles);
+  let hasDraftMarkdown = $derived(hasMarkdownFormatting(draft));
+  let showMarkdownPreview = $derived(hasDraftMarkdown && !previewHidden);
+  let totalStagedBytes = $derived(
+    stagedAttachments.reduce((sum, item) => sum + item.file.size, 0)
+  );
+  let canSend = $derived(!sending && (Boolean(draft.trim()) || stagedAttachments.length > 0));
 </script>
 
 <svelte:window
   onclick={() => {
     if (openPopover) openPopover = null;
+  }}
+  ondragend={() => {
+    paneDragDepth = 0;
+  }}
+  onblur={() => {
+    paneDragDepth = 0;
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape' && !e.isComposing) {
@@ -322,18 +539,34 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
   class="chat-pane"
-  class:drag-over={dragOver}
-  ondragover={(e) => {
-    e.preventDefault();
-    dragOver = true;
-  }}
-  ondragleave={(e) => {
-    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-      dragOver = false;
-    }
-  }}
+  class:drag-over={showDropOverlay}
+  ondragenter={onPaneDragEnter}
+  ondragover={onPaneDragOver}
+  ondragleave={onPaneDragLeave}
   ondrop={onDrop}
 >
+  {#if showDropOverlay}
+    <div class="drop-overlay" class:blocked={Boolean(editing)} aria-live="polite">
+      <div class="drop-card">
+        <div class="drop-icon" aria-hidden="true">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+        </div>
+        {#if editing}
+          <div class="drop-title">Finish editing first</div>
+          <div class="drop-sub">Cancel or save your edit before attaching files.</div>
+        {:else}
+          <div class="drop-title">Drop files to attach</div>
+          <div class="drop-sub">
+            Send to {conversation.title} · photos, videos, or documents (max {MAX_ATTACHMENTS} files, 55 MB)
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
   <header class="chat-head">
     <div class="head-left">
       <button type="button" class="icon-btn back-btn" onclick={onBack} aria-label="Back">
@@ -448,13 +681,19 @@
     {/each}
   </div>
 
-  {#if replyTo || editing || stagedFiles.length > 0}
+  {#if replyTo || editing || stagedAttachments.length > 0 || hasDraftMarkdown}
     <div class="composer-banner">
       {#if replyTo}
         <div class="banner-row accent">
           <div class="banner-text">
             <span class="banner-label">Replying to {replyTo.is_outgoing ? 'yourself' : replyTo.sender_name || conversation.title}</span>
-            <span class="banner-preview">{replyTo.body?.slice(0, 100) || 'Attachment'}</span>
+            <span class="banner-preview">
+              {#if replyTo.body}
+                <MarkdownText text={replyTo.body} inline />
+              {:else}
+                Attachment
+              {/if}
+            </span>
           </div>
           <button type="button" class="icon-btn" onclick={() => (replyTo = null)} aria-label="Cancel reply">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -468,7 +707,11 @@
         <div class="banner-row accent">
           <div class="banner-text">
             <span class="banner-label">Editing message</span>
-            <span class="banner-preview">{editing.body?.slice(0, 100)}</span>
+            <span class="banner-preview">
+              {#if editing.body}
+                <MarkdownText text={editing.body} inline />
+              {/if}
+            </span>
           </div>
           <button
             type="button"
@@ -487,21 +730,118 @@
           </button>
         </div>
       {/if}
-      {#if stagedFiles.length > 0}
-        <div class="staged-list">
-          {#each stagedFiles as f, idx}
-            <span class="staged-chip">
-              <span class="staged-name">{f.name}</span>
+      {#if stagedAttachments.length > 0}
+        <div class="staged-section">
+          <div class="staged-meta">
+            <span>
+              {stagedAttachments.length} {stagedAttachments.length === 1 ? 'attachment' : 'attachments'}
+              {#if totalStagedBytes > 0}
+                · {formatFileSize(totalStagedBytes)}
+              {/if}
+            </span>
+            {#if stagedAttachments.length > 1}
+              <button type="button" class="text-action" onclick={clearStagedAttachments}>
+                Clear all
+              </button>
+            {/if}
+          </div>
+          <div class="staged-list">
+            {#each stagedAttachments as item (item.id)}
+              {#if item.previewUrl}
+                <div class="staged-thumb" title={`${item.file.name} (${formatFileSize(item.file.size)})`}>
+                  <button
+                    type="button"
+                    class="thumb-open"
+                    onclick={() => (lightbox = { url: item.previewUrl!, alt: item.file.name })}
+                    aria-label={`Preview ${item.file.name}`}
+                  >
+                    <img src={item.previewUrl} alt={item.file.name} />
+                  </button>
+                  <button
+                    type="button"
+                    class="thumb-remove"
+                    onclick={() => removeStagedAttachment(item.id)}
+                    aria-label={`Remove ${item.file.name}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              {:else}
+                <div class="staged-file-card" title={item.file.name}>
+                  <span class="staged-file-icon" aria-hidden="true">
+                    {#if item.kind === 'video'}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="2" y="4" width="20" height="16" rx="2" />
+                        <polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none" />
+                      </svg>
+                    {:else if item.kind === 'audio'}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M9 18V5l12-2v13" />
+                        <circle cx="6" cy="18" r="3" />
+                        <circle cx="18" cy="16" r="3" />
+                      </svg>
+                    {:else}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <polyline points="14 2 14 8 20 8" />
+                      </svg>
+                    {/if}
+                  </span>
+                  <div class="staged-file-info">
+                    <span class="staged-name">{item.file.name}</span>
+                    <span class="staged-size">{formatFileSize(item.file.size)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="chip-x"
+                    onclick={() => removeStagedAttachment(item.id)}
+                    aria-label={`Remove ${item.file.name}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              {/if}
+            {/each}
+            {#if stagedAttachments.length < MAX_ATTACHMENTS}
               <button
                 type="button"
-                class="chip-x"
-                onclick={() => (stagedFiles = stagedFiles.filter((_, i) => i !== idx))}
-                aria-label="Remove file"
+                class="staged-add-btn"
+                onclick={() => fileInputEl?.click()}
+                title="Add more files"
+                aria-label="Add more files"
               >
-                ×
+                +
               </button>
-            </span>
-          {/each}
+            {/if}
+          </div>
+        </div>
+      {/if}
+      {#if showMarkdownPreview}
+        <div class="md-preview-box">
+          <div class="md-preview-head">
+            <span class="md-preview-label">Message preview</span>
+            <button
+              type="button"
+              class="text-action"
+              onclick={() => (previewHidden = true)}
+              aria-label="Hide message preview"
+            >
+              Hide
+            </button>
+          </div>
+          <div class="md-preview-bubble">
+            <MarkdownText text={draft} variant="out" />
+          </div>
+        </div>
+      {:else if hasDraftMarkdown}
+        <div class="md-preview-collapsed">
+          <button
+            type="button"
+            class="text-action"
+            onclick={() => (previewHidden = false)}
+          >
+            Show formatted preview
+          </button>
         </div>
       {/if}
     </div>
@@ -521,7 +861,7 @@
       hidden
       onchange={(e) => {
         const files = (e.currentTarget as HTMLInputElement).files;
-        if (files?.length) stagedFiles = [...stagedFiles, ...Array.from(files)];
+        if (files?.length) stageIncomingFiles(Array.from(files), 0);
         (e.currentTarget as HTMLInputElement).value = '';
       }}
     />
@@ -580,6 +920,7 @@
 
 <style>
   .chat-pane {
+    position: relative;
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -587,9 +928,59 @@
     min-width: 0;
     background: var(--bg);
   }
-  .chat-pane.drag-over {
-    outline: 3px dashed var(--accent);
-    outline-offset: -6px;
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    background: color-mix(in srgb, var(--bg) 82%, transparent);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
+    pointer-events: none;
+  }
+  .drop-card {
+    width: 100%;
+    max-width: 420px;
+    border: 2px dashed var(--accent);
+    background: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
+    border-radius: 18px;
+    padding: 2rem 1.5rem;
+    text-align: center;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .drop-overlay.blocked .drop-card {
+    border-color: var(--warn);
+  }
+  .drop-icon {
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 0.2rem;
+  }
+  .drop-overlay.blocked .drop-icon {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    color: var(--warn);
+  }
+  .drop-title {
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .drop-sub {
+    font-size: 0.84rem;
+    color: var(--text-muted);
+    line-height: 1.4;
   }
   .chat-head {
     display: flex;
@@ -707,34 +1098,178 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .staged-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .staged-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+  }
+  .text-action {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: 0.75rem;
+    font-weight: 500;
+    padding: 0.1rem 0.25rem;
+    border-radius: 6px;
+  }
+  .text-action:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
   .staged-list {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.35rem;
+    align-items: center;
+    gap: 0.45rem;
+    max-height: 150px;
+    overflow-y: auto;
+    padding: 7px 7px 2px 0;
   }
-  .staged-chip {
+  .staged-thumb {
+    position: relative;
+    width: 62px;
+    height: 62px;
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+  .thumb-open {
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface-elevated);
+    display: block;
+  }
+  .thumb-open img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .thumb-remove {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1.5px solid var(--bg-elevated);
+    background: var(--text);
+    color: var(--bg);
+    font-size: 0.85rem;
+    line-height: 1;
     display: inline-flex;
     align-items: center;
-    gap: 0.35rem;
+    justify-content: center;
+    padding: 0;
+  }
+  .thumb-remove:hover {
+    background: var(--danger);
+    color: #fff;
+  }
+  .staged-file-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
     background: var(--surface-elevated);
     border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 0.2rem 0.6rem;
+    border-radius: 10px;
+    padding: 0.38rem 0.55rem;
     max-width: 240px;
+  }
+  .staged-file-icon {
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .staged-file-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
   }
   .staged-name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .staged-size {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+  }
+  .staged-add-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    border: 1.5px dashed var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 1.15rem;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .staged-add-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
   }
   .chip-x {
     border: none;
     background: transparent;
-    padding: 0;
+    padding: 0 0.1rem;
     color: var(--text-muted);
     font-size: 1rem;
     line-height: 1;
+    flex-shrink: 0;
+  }
+  .chip-x:hover {
+    color: var(--danger);
+  }
+  .md-preview-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  .md-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .md-preview-label {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+  .md-preview-bubble {
+    align-self: flex-end;
+    max-width: min(85%, 560px);
+    max-height: 180px;
+    overflow-y: auto;
+    padding: 0.5rem 0.8rem;
+    border-radius: 16px;
+    background: var(--bubble-out);
+    color: var(--bubble-out-text);
+    font-size: 0.91rem;
+    line-height: 1.38;
+  }
+  .md-preview-collapsed {
+    display: flex;
+    justify-content: flex-end;
   }
   .composer {
     display: flex;
@@ -811,6 +1346,10 @@
     }
     .messages {
       padding: 0.7rem 0.75rem;
+    }
+    .md-preview-bubble {
+      max-width: 100%;
+      max-height: 130px;
     }
   }
 </style>

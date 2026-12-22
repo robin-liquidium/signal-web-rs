@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, connectEvents } from './lib/api';
+  import { extractDroppedFiles, isFileDrag, validateIncomingFiles } from './lib/files';
   import {
     notifySwActiveChat,
     registerServiceWorker,
@@ -10,7 +11,7 @@
   import LoginScreen from './lib/components/LoginScreen.svelte';
   import LinkScreen from './lib/components/LinkScreen.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
-  import ChatView from './lib/components/ChatView.svelte';
+  import ChatView, { type IncomingDropBatch } from './lib/components/ChatView.svelte';
   import NewChatModal from './lib/components/NewChatModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
 
@@ -27,10 +28,14 @@
   let showSettings = $state(false);
   let toast = $state<{ msg: string; error: boolean } | null>(null);
   let theme = $state<'light' | 'dark'>('dark');
+  let windowDragDepth = $state(0);
+  let pendingDrop = $state<IncomingDropBatch | null>(null);
+  let chatSending = $state(false);
 
   let stopWs: (() => void) | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let selectSeq = 0;
+  let dropSeq = 0;
   const convFetchEpoch = new Map<string, number>();
   const oldestFetchedTsByConv = new Map<string, number>();
   const inflightFetchBuffers = new Map<string, Set<ServerEvent[]>>();
@@ -411,7 +416,88 @@
   });
 
   let activeConv = $derived(conversations.find((c) => c.id === activeId) ?? null);
+  let canAcceptFileDrop = $derived(
+    Boolean(
+      auth?.authenticated &&
+        status?.linked &&
+        status.state !== 'awaiting_qr_scan' &&
+        status.state !== 'linked_syncing_history'
+    )
+  );
+  let windowDraggingFiles = $derived(canAcceptFileDrop && windowDragDepth > 0);
+
+  function handleConversationDrop(convId: string, files: File[], skippedDirectories: number) {
+    windowDragDepth = 0;
+    if (files.length === 0 && skippedDirectories === 0) return;
+    if (activeId !== convId) {
+      if (chatSending) {
+        showToast('Wait for the current upload to finish before switching chats', true);
+        return;
+      }
+      // Validate before switching chats so rejected drops (folders/empty/oversized) do not clear active staged files.
+      const { added, warnings } = validateIncomingFiles([], files);
+      if (added.length === 0) {
+        const msgs: string[] = [];
+        if (skippedDirectories > 0) {
+          msgs.push(
+            skippedDirectories === 1
+              ? 'Skipped 1 folder (drop individual files instead)'
+              : `Skipped ${skippedDirectories} folders (drop individual files instead)`
+          );
+        }
+        msgs.push(...warnings);
+        if (msgs.length > 0) showToast(msgs.join(' · '), true);
+        return;
+      }
+      selectConversation(convId);
+    }
+    pendingDrop = { id: ++dropSeq, convId, files, skippedDirectories };
+  }
+
+  function handleWindowDragEnter(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    if (!canAcceptFileDrop) return;
+    windowDragDepth += 1;
+  }
+
+  function handleWindowDragOver(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = canAcceptFileDrop && activeConv ? 'copy' : 'none';
+    }
+  }
+
+  function handleWindowDragLeave(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    windowDragDepth = Math.max(0, windowDragDepth - 1);
+  }
+
+  function handleWindowDrop(e: DragEvent) {
+    if (!isFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    windowDragDepth = 0;
+    if (!canAcceptFileDrop) return;
+    const { files, skippedDirectories } = extractDroppedFiles(e.dataTransfer);
+    if (activeConv) {
+      if (files.length > 0 || skippedDirectories > 0) {
+        pendingDrop = { id: ++dropSeq, convId: activeConv.id, files, skippedDirectories };
+      }
+    } else {
+      showToast('Select a conversation or drop files onto a chat in the sidebar');
+    }
+  }
 </script>
+
+<svelte:window
+  ondragenter={handleWindowDragEnter}
+  ondragover={handleWindowDragOver}
+  ondragleave={handleWindowDragLeave}
+  ondrop={handleWindowDrop}
+  ondragend={() => (windowDragDepth = 0)}
+  onblur={() => (windowDragDepth = 0)}
+/>
 
 {#if !auth}
   <div class="boot"><div class="spinner"></div></div>
@@ -429,9 +515,11 @@
         {activeId}
         {status}
         {wsConnected}
+        draggingFiles={windowDraggingFiles}
         onSelect={selectConversation}
         onOpenNewChat={() => (showNewChat = true)}
         onOpenSettings={() => (showSettings = true)}
+        onDropFiles={handleConversationDrop}
       />
     </div>
     <div class="pane-main">
@@ -443,6 +531,17 @@
           hasMore={hasMoreByConv[activeConv.id] ?? false}
           loadingOlder={Boolean(loadingOlderByConv[activeConv.id])}
           typingSenders={typingByConv[activeConv.id] ?? []}
+          {windowDraggingFiles}
+          incomingDrop={pendingDrop}
+          onDropConsumed={(id) => {
+            if (pendingDrop?.id === id) pendingDrop = null;
+          }}
+          onDragEnded={() => {
+            windowDragDepth = 0;
+          }}
+          onSendingChange={(v) => {
+            chatSending = v;
+          }}
           onBack={() => {
             selectSeq++;
             activeId = null;
@@ -460,14 +559,19 @@
           onConversationChanged={upsertConv}
         />
       {:else}
-        <div class="empty-chat">
+        <div class="empty-chat" class:drag-hint={windowDraggingFiles}>
           <div class="empty-inner">
             <svg class="empty-logo" width="56" height="56" viewBox="0 0 100 100" aria-hidden="true">
               <circle cx="50" cy="50" r="44" fill="var(--accent)" opacity="0.16" />
               <path d="M30 48c0-11 9-20 20-20s20 9 20 20-9 20-20 20c-3 0-6-.7-9-2l-10 3 3-9c-2.5-3.3-4-7.5-4-12z" fill="var(--accent)" />
             </svg>
-            <h2>Signal</h2>
-            <p>Select a conversation to start messaging.</p>
+            {#if windowDraggingFiles}
+              <h2>Drop onto a chat</h2>
+              <p>Drop files onto a conversation in the sidebar, or open a chat first.</p>
+            {:else}
+              <h2>Signal</h2>
+              <p>Select a conversation to start messaging.</p>
+            {/if}
           </div>
         </div>
       {/if}
@@ -534,6 +638,12 @@
     justify-content: center;
     color: var(--text-muted);
     text-align: center;
+    transition: background 0.14s ease;
+  }
+  .empty-chat.drag-hint {
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+    outline: 2px dashed var(--accent);
+    outline-offset: -12px;
   }
   .empty-inner h2 {
     margin: 0 0 0.35rem;
