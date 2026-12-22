@@ -389,10 +389,10 @@ function serializeNode(node: Node, ctx: WalkContext): string {
 
   if (tag === 'CODE') {
     if (ctx.inPre) return el.textContent ?? '';
-    const formatted = formatInlineCode(el.textContent ?? '');
-    if (!formatted) return '';
+    const rawCode = el.textContent ?? '';
+    if (!rawCode) return '';
     const token = `\uE000INLINECODE_${ctx.preservedInline.length}\uE001`;
-    ctx.preservedInline.push(formatted);
+    ctx.preservedInline.push(rawCode);
     return token;
   }
 
@@ -481,11 +481,14 @@ export function domToMarkdown(root: Node): string {
   };
   const raw = serializeChildren(root, ctx);
   let cleaned = cleanConvertedMarkdown(raw);
-  for (let idx = 0; idx < ctx.preservedInline.length; idx++) {
-    const token = `\uE000INLINECODE_${idx}\uE001`;
-    const code = ctx.preservedInline[idx];
-    cleaned = cleaned.replace(token, () => code);
-  }
+  cleaned = cleaned.replace(/(?:\uE000INLINECODE_\d+\uE001)+/g, (run) => {
+    let combined = '';
+    for (const m of run.matchAll(/\uE000INLINECODE_(\d+)\uE001/g)) {
+      const idx = Number.parseInt(m[1], 10);
+      combined += ctx.preservedInline[idx] ?? '';
+    }
+    return formatInlineCode(combined);
+  });
   for (let idx = 0; idx < ctx.preservedBlocks.length; idx++) {
     const token = `\uE000CODEBLOCK_${idx}\uE001`;
     const block = ctx.preservedBlocks[idx].replace(/^\n+|\n+$/g, '');

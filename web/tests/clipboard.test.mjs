@@ -293,6 +293,13 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
     type: 'italic',
     children: [{ type: 'text', text: '2*3' }],
   });
+
+  const adjacentCode = el('body', {}, [
+    el('p', {}, [el('code', {}, [textNode('a')]), el('code', {}, [textNode('b')])]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(adjacentCode)), [
+    { type: 'paragraph', inlines: [{ type: 'code', text: 'ab' }] },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
