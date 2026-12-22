@@ -36,8 +36,8 @@ test('parses inline bold, italic, bold-italic, strikethrough, code, spoiler, and
 });
 
 test('does not mangle intraword underscores, math expressions, or URLs with underscores/parens', () => {
-  assert.deepEqual(parseInline('foo_bar_baz and 2 * 3 * 4'), [
-    { type: 'text', text: 'foo_bar_baz and 2 * 3 * 4' },
+  assert.deepEqual(parseInline('foo_bar_baz and привет_мир_тест and 2 * 3 * 4'), [
+    { type: 'text', text: 'foo_bar_baz and привет_мир_тест and 2 * 3 * 4' },
   ]);
 
   assert.deepEqual(
@@ -339,6 +339,7 @@ test('handles adversarial long markdown inputs in linear time', () => {
   const adversarial = [
     '*'.repeat(40_000),
     '['.repeat(40_000),
+    '[a]('.repeat(10_000),
     '~'.repeat(40_000),
     '`'.repeat(40_000),
     '> '.repeat(200) + 'deep',

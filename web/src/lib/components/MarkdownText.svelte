@@ -120,7 +120,12 @@
           {#each block.items as item, itemIdx}
             <li class:md-task={item.checked !== undefined}>
               {#if item.checked !== undefined}
-                <span class="md-checkbox" class:checked={item.checked} aria-hidden="true">
+                <span
+                  class="md-checkbox"
+                  class:checked={item.checked}
+                  role="img"
+                  aria-label={item.checked ? 'Completed task' : 'Incomplete task'}
+                >
                   {item.checked ? '☑' : '☐'}
                 </span>
               {/if}

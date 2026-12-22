@@ -30,7 +30,7 @@ const ESCAPABLE_ASCII = new Set(['\\', '*', '_', '~', '`', '[', ']', '(', ')', '
 
 function isWordChar(ch: string | undefined): boolean {
   if (!ch) return false;
-  return /[a-zA-Z0-9]/.test(ch);
+  return /[\p{L}\p{N}]/u.test(ch);
 }
 
 function isSpaceChar(ch: string | undefined): boolean {
@@ -63,25 +63,29 @@ function pushLinkifiedText(out: InlineNode[], text: string, allowLinks: boolean)
   }
 }
 
+const MAX_LINK_DEST_LEN = 2048;
+
 /**
  * Finds the end of a balanced parenthesized destination for `[label](url)`,
- * starting at the opening `(` index. Returns -1 if unterminated or contains raw whitespace/newlines.
+ * starting at the opening `(` index. Returns -1 if unterminated, exceeds `MAX_LINK_DEST_LEN`,
+ * or contains raw whitespace/newlines.
  */
 function findLinkDestinationEnd(text: string, openParenIdx: number): number {
+  const maxIdx = Math.min(text.length, openParenIdx + MAX_LINK_DEST_LEN);
   let depth = 1;
   let i = openParenIdx + 1;
-  if (i < text.length && text[i] === '<') {
+  if (i < maxIdx && text[i] === '<') {
     // Angle-bracketed destination: [label](<https://example.com/a b>)
     const closeAngle = text.indexOf('>', i + 1);
-    if (closeAngle !== -1 && text[closeAngle + 1] === ')') {
+    if (closeAngle !== -1 && closeAngle < maxIdx && text[closeAngle + 1] === ')') {
       return closeAngle + 1;
     }
     return -1;
   }
-  while (i < text.length) {
+  while (i < maxIdx) {
     const ch = text[i];
     if (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t') return -1;
-    if (ch === '\\' && i + 1 < text.length) {
+    if (ch === '\\' && i + 1 < maxIdx) {
       i += 2;
       continue;
     }
@@ -325,6 +329,7 @@ function parseInlineWithProtectedUrls(
   const out: InlineNode[] = [];
   const noDelimUntil = new Map<string, number>();
   let noCloseBracketUntil = -1;
+  let noCloseParenUntil = -1;
   let plainBuf = '';
   let i = 0;
 
@@ -482,26 +487,36 @@ function parseInlineWithProtectedUrls(
         noCloseBracketUntil = limit;
       } else {
         const labelEnd = findLinkLabelEnd(text, i);
-        if (labelEnd > i + 1 && text[labelEnd + 1] === '(') {
-          const destEnd = findLinkDestinationEnd(text, labelEnd + 1);
-          if (destEnd !== -1) {
-            const rawLabel = text.slice(i + 1, labelEnd);
-            let rawUrl = text.slice(labelEnd + 2, destEnd).trim();
-            if (rawUrl.startsWith('<') && rawUrl.endsWith('>')) {
-              rawUrl = rawUrl.slice(1, -1).trim();
-            }
-            rawUrl = rawUrl.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1');
-            const href = toSafeHref(rawUrl);
-            if (href) {
-              flushPlain();
-              const children = parseInlineWithProtectedUrls(rawLabel, depth + 1, false);
-              if (allowLinks) {
-                out.push({ type: 'link', href, children, explicit: true });
-              } else {
-                out.push(...children);
+        if (labelEnd > i + 1 && text[labelEnd + 1] === '(' && labelEnd + 1 >= noCloseParenUntil) {
+          const firstParenClose = text.indexOf(')', labelEnd + 2);
+          if (firstParenClose === -1 || firstParenClose >= limit) {
+            noCloseParenUntil = limit;
+          } else {
+            const destEnd = findLinkDestinationEnd(text, labelEnd + 1);
+            if (destEnd !== -1) {
+              const rawLabel = text.slice(i + 1, labelEnd);
+              let rawUrl = text.slice(labelEnd + 2, destEnd).trim();
+              if (rawUrl.startsWith('<') && rawUrl.endsWith('>')) {
+                rawUrl = rawUrl.slice(1, -1).trim();
               }
-              i = destEnd + 1;
-              continue;
+              rawUrl = rawUrl.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1');
+              const href = toSafeHref(rawUrl);
+              if (href) {
+                flushPlain();
+                const children = parseInlineWithProtectedUrls(
+                  rawLabel,
+                  depth + 1,
+                  false,
+                  concealUnclosedSpoilers
+                );
+                if (allowLinks) {
+                  out.push({ type: 'link', href, children, explicit: true });
+                } else {
+                  out.push(...children);
+                }
+                i = destEnd + 1;
+                continue;
+              }
             }
           }
         }

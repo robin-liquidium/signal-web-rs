@@ -49,6 +49,7 @@
     onConversationChanged: (conv: Conversation) => void;
     onDropConsumed?: (id: number) => void;
     onDragEnded?: () => void;
+    onSendingChange?: (sending: boolean) => void;
   }
   let {
     conversation,
@@ -66,6 +67,7 @@
     onConversationChanged,
     onDropConsumed,
     onDragEnded,
+    onSendingChange,
   }: Props = $props();
 
   let draftsByConv = $state<Record<string, string>>({});
@@ -400,9 +402,14 @@
     paneDragDepth += 1;
   }
 
+  $effect(() => {
+    onSendingChange?.(sending);
+  });
+
   function onPaneDragOver(e: DragEvent) {
     if (!isFileDrag(e.dataTransfer)) return;
     e.preventDefault();
+    e.stopPropagation();
     if (e.dataTransfer) {
       e.dataTransfer.dropEffect = editing ? 'none' : 'copy';
     }
@@ -491,6 +498,7 @@
 
   onDestroy(() => {
     if (highlightTimer) clearTimeout(highlightTimer);
+    onSendingChange?.(false);
     revokeAttachments(stagedAttachments);
   });
 

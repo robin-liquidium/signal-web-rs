@@ -485,6 +485,14 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  // Linear-time check on 40,000 repeated opening brackets inside rich HTML
+  const start = performance.now();
+  const manyBrackets = el('body', {}, [el('strong', {}, [textNode('['.repeat(40_000))])]);
+  const bracketMd = domToMarkdown(manyBrackets);
+  const elapsedMs = performance.now() - start;
+  assert.ok(bracketMd.startsWith('**['), 'expected bold wrapper');
+  assert.ok(elapsedMs < 250, `expected linear-time bracket escaping (<250ms), took ${elapsedMs.toFixed(1)}ms`);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

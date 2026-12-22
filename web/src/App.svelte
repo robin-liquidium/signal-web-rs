@@ -30,6 +30,7 @@
   let theme = $state<'light' | 'dark'>('dark');
   let windowDragDepth = $state(0);
   let pendingDrop = $state<IncomingDropBatch | null>(null);
+  let chatSending = $state(false);
 
   let stopWs: (() => void) | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -429,6 +430,10 @@
     windowDragDepth = 0;
     if (files.length === 0 && skippedDirectories === 0) return;
     if (activeId !== convId) {
+      if (chatSending) {
+        showToast('Wait for the current upload to finish before switching chats', true);
+        return;
+      }
       // Validate before switching chats so rejected drops (folders/empty/oversized) do not clear active staged files.
       const { added, warnings } = validateIncomingFiles([], files);
       if (added.length === 0) {
@@ -533,6 +538,9 @@
           }}
           onDragEnded={() => {
             windowDragDepth = 0;
+          }}
+          onSendingChange={(v) => {
+            chatSending = v;
           }}
           onBack={() => {
             selectSeq++;

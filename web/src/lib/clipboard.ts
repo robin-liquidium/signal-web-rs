@@ -322,20 +322,22 @@ function extractPreText(node: Node): string {
 }
 
 function escapeMarkdownSegment(seg: string): string {
-  // Escape backslashes and inline markdown syntax characters while keeping intraword underscores
-  // (e.g. `foo_bar_baz`) readable and avoiding double-escaping.
-  return seg
+  // Escape backslashes and inline markdown syntax characters in O(n) linear time while keeping
+  // Unicode intraword underscores (e.g. `foo_bar_baz`, `привет_мир_тест`) readable.
+  let out = seg
     .replace(/\\/g, '\\\\')
     .replace(/([*~`])/g, '\\$1')
     .replace(/\|\|/g, '\\|\\|')
-    .replace(/\[(?=[^\]]*\]\()/g, '\\[')
     .replace(/_/g, (_m, offset: number, full: string) => {
       const prev = full[offset - 1];
       const next = full[offset + 1];
-      // Leave intraword underscores (`foo_bar`) readable; escape boundary underscores (`_foo_`, `__x__`).
-      if (prev && /[a-zA-Z0-9]/.test(prev) && next && /[a-zA-Z0-9]/.test(next)) return '_';
+      if (prev && /[\p{L}\p{N}]/u.test(prev) && next && /[\p{L}\p{N}]/u.test(next)) return '_';
       return '\\_';
     });
+  if (out.includes('](')) {
+    out = out.replace(/\[/g, '\\[');
+  }
+  return out;
 }
 
 function escapeRichTextNode(raw: string): string {
