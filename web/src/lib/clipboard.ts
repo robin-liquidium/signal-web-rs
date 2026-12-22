@@ -73,13 +73,37 @@ function hasStrikeStyle(el: Element): boolean {
   return /text-decoration(?:-line)?\s*:[^;]*line-through/.test(getStyleAttr(el));
 }
 
+function countEdgeRun(str: string, ch: string, fromEnd: boolean): number {
+  let count = 0;
+  if (fromEnd) {
+    for (let i = str.length - 1; i >= 0 && str[i] === ch; i--) count++;
+  } else {
+    for (let i = 0; i < str.length && str[i] === ch; i++) count++;
+  }
+  return count;
+}
+
+function alreadyWrapped(core: string, marker: string): boolean {
+  if (core.length <= marker.length * 2) return false;
+  if (marker === '*') {
+    const leadRun = countEdgeRun(core, '*', false);
+    const trailRun = countEdgeRun(core, '*', true);
+    // Avoid double-wrapping `*x*` or `***x***`, while still wrapping bold `**x**` -> `***x***`.
+    return (leadRun === 1 && trailRun === 1) || (leadRun >= 3 && trailRun >= 3);
+  }
+  if (marker === '**') {
+    return countEdgeRun(core, '*', false) >= 2 && countEdgeRun(core, '*', true) >= 2;
+  }
+  return core.startsWith(marker) && core.endsWith(marker);
+}
+
 function wrapSingleLine(content: string, marker: string): string {
   if (!content.trim()) return content;
   const lead = /^\s*/.exec(content)?.[0] ?? '';
   const trail = /\s*$/.exec(content)?.[0] ?? '';
   const core = content.slice(lead.length, content.length - trail.length);
   if (!core) return content;
-  if (core.startsWith(marker) && core.endsWith(marker) && core.length > marker.length * 2) {
+  if (alreadyWrapped(core, marker)) {
     return content;
   }
   return `${lead}${marker}${core}${marker}${trail}`;
@@ -166,19 +190,34 @@ function serializeList(el: Element, ordered: boolean, ctx: WalkContext): string 
     if (childEl.tagName !== 'LI') continue;
 
     let checkboxPrefix = '';
-    const nestedParts: string[] = [];
-    let inlinePart = '';
+    let pendingInline = '';
+    let emittedHeader = false;
+    const marker = ordered ? `${index++}. ` : '- ';
+    const flushPending = (forceHeader: boolean) => {
+      const cleaned = pendingInline.replace(/\n+/g, ' ').replace(/[ \t]{2,}/g, ' ').trim();
+      pendingInline = '';
+      if (!emittedHeader) {
+        if (cleaned || checkboxPrefix || forceHeader) {
+          lines.push(`${indent}${marker}${checkboxPrefix}${cleaned}`.trimEnd());
+          emittedHeader = true;
+        }
+      } else if (cleaned) {
+        lines.push(`${indent}  ${cleaned}`);
+      }
+    };
 
     for (let liChild = childEl.firstChild; liChild; liChild = liChild.nextSibling) {
       if (liChild.nodeType === 1) {
         const liEl = liChild as Element;
         if (liEl.tagName === 'UL' || liEl.tagName === 'OL') {
-          nestedParts.push(
-            serializeList(liEl, liEl.tagName === 'OL', {
-              ...ctx,
-              listDepth: ctx.listDepth + 1,
-            })
-          );
+          flushPending(true);
+          const nested = serializeList(liEl, liEl.tagName === 'OL', {
+            ...ctx,
+            listDepth: ctx.listDepth + 1,
+          });
+          if (nested.trim()) {
+            lines.push(nested.replace(/^\n+|\n+$/g, ''));
+          }
           continue;
         }
         if (
@@ -190,17 +229,10 @@ function serializeList(el: Element, ordered: boolean, ctx: WalkContext): string 
           continue;
         }
       }
-      inlinePart += serializeNode(liChild, ctx);
+      pendingInline += serializeNode(liChild, ctx);
     }
 
-    const cleanedInline = inlinePart.replace(/\n+/g, ' ').replace(/[ \t]{2,}/g, ' ').trim();
-    const marker = ordered ? `${index++}. ` : '- ';
-    if (cleanedInline || checkboxPrefix) {
-      lines.push(`${indent}${marker}${checkboxPrefix}${cleanedInline}`);
-    }
-    for (const nested of nestedParts) {
-      if (nested.trim()) lines.push(nested.replace(/^\n+|\n+$/g, ''));
-    }
+    flushPending(false);
   }
 
   if (lines.length === 0) return '';

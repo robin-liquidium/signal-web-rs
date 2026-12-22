@@ -174,6 +174,24 @@ test('domToMarkdown preserves <br> and block line breaks inside pasted <pre> cod
   assert.equal(domToMarkdown(root), '```ts\nconst a = 1;\nconst b = 2;\n```');
 });
 
+test('domToMarkdown preserves bold-inside-italic and document order around nested lists', () => {
+  const emStrong = el('body', {}, [
+    el('p', {}, [el('em', {}, [el('strong', {}, [textNode('both')])])]),
+  ]);
+  assert.equal(domToMarkdown(emStrong), '***both***');
+
+  const nestedOrder = el('body', {}, [
+    el('ul', {}, [
+      el('li', {}, [
+        el('p', {}, [textNode('Before')]),
+        el('ul', {}, [el('li', {}, [textNode('Nested')])]),
+        el('p', {}, [textNode('After')]),
+      ]),
+    ]),
+  ]);
+  assert.equal(domToMarkdown(nestedOrder), '- Before\n  - Nested\n  After');
+});
+
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {
   const dummyTree = () => el('body', {}, [el('strong', {}, [textNode('hi')])]);
 
