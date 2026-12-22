@@ -346,6 +346,47 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  const escapedBeforeEm = el('body', {}, [
+    el('p', {}, [
+      textNode('2*'),
+      el('em', {}, [textNode('3')]),
+      textNode(' '),
+      el('strong', {}, [textNode('now')]),
+    ]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(escapedBeforeEm)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        { type: 'text', text: '2*' },
+        { type: 'italic', children: [{ type: 'text', text: '3' }] },
+        { type: 'text', text: ' ' },
+        { type: 'bold', children: [{ type: 'text', text: 'now' }] },
+      ],
+    },
+  ]);
+
+  const italicUrlWithStar = el('body', {}, [
+    el('p', {}, [el('em', {}, [textNode('https://example.com/a*b')])]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(italicUrlWithStar)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        {
+          type: 'italic',
+          children: [
+            {
+              type: 'link',
+              href: 'https://example.com/a*b',
+              children: [{ type: 'text', text: 'https://example.com/a*b' }],
+            },
+          ],
+        },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

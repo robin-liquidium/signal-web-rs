@@ -174,6 +174,26 @@ function findClosingDelimiter(
       i += tickLen;
       continue;
     }
+    // Skip interior punctuation inside scheme URLs (e.g. `*https://example.com/a*b*`)
+    // while leaving any trailing closing delimiter attached to the end of the URL intact.
+    if (
+      (ch === 'h' || ch === 'H' || ch === 'm' || ch === 'M') &&
+      (i === fromIdx || !/[a-zA-Z0-9_]/.test(text[i - 1]))
+    ) {
+      const urlMatch = /^(?:https?:\/\/(?:(?!\|\|)[^\s<>"`])+|mailto:(?:(?!\|\|)[^\s<>"`])+)/i.exec(
+        text.slice(i, limit)
+      );
+      if (urlMatch) {
+        let urlLen = urlMatch[0].length;
+        while (urlLen > 0 && text[i + urlLen - 1] === delim[0]) {
+          urlLen--;
+        }
+        if (urlLen > 0) {
+          i += urlLen;
+          continue;
+        }
+      }
+    }
     if (text.startsWith(delim, i)) {
       if (dLen === 1) {
         // Measure the full contiguous delimiter run so nested `**...**` inside `*...*`

@@ -173,15 +173,27 @@ interface WalkContext {
   preservedInline: string[];
 }
 
+function isEscapedAt(str: string, idx: number): boolean {
+  let backslashes = 0;
+  for (let i = idx - 1; i >= 0 && str[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
 function appendSerialized(acc: string, next: string): string {
   if (!acc || !next) return acc + next;
   // Merge touching identical emphasis spans (e.g. `<em>foo</em><em>bar</em>` -> `*foobar*`,
   // `<strong>a</strong><strong>b</strong>` -> `**ab**`, `<del>a</del><del>b</del>` -> `~~ab~~`)
   // so concatenated closing+opening markers never create ambiguous runs like `*foo**bar*`.
+  // Skip when the trailing delimiter in `acc` is backslash-escaped (e.g. `2\*` + `*3*`).
   for (const ch of ['*', '~'] as const) {
     const endRun = countEdgeRun(acc, ch, true);
     const startRun = countEdgeRun(next, ch, false);
-    if (endRun > 0 && endRun === startRun && (ch === '*' ? endRun <= 3 : endRun === 2)) {
+    if (
+      endRun > 0 &&
+      endRun === startRun &&
+      (ch === '*' ? endRun <= 3 : endRun === 2) &&
+      !isEscapedAt(acc, acc.length - endRun)
+    ) {
       const before = acc[acc.length - endRun - 1];
       const after = next[startRun];
       if (before && !/\s/.test(before) && after && !/\s/.test(after)) {
