@@ -251,6 +251,26 @@ test('domToMarkdown preserves <pre> boundaries inside list items and escapes tex
       ],
     },
   ]);
+
+  const adjacentSame = el('body', {}, [
+    el('p', {}, [
+      el('em', {}, [textNode('foo')]),
+      el('em', {}, [textNode('bar')]),
+      textNode(' '),
+      el('strong', {}, [textNode('a')]),
+      el('strong', {}, [textNode('b')]),
+    ]),
+  ]);
+  assert.deepEqual(parseMarkdown(domToMarkdown(adjacentSame)), [
+    {
+      type: 'paragraph',
+      inlines: [
+        { type: 'italic', children: [{ type: 'text', text: 'foobar' }] },
+        { type: 'text', text: ' ' },
+        { type: 'bold', children: [{ type: 'text', text: 'ab' }] },
+      ],
+    },
+  ]);
 });
 
 test('extractFormattedPaste keeps raw markdown text/plain untouched and skips code-editor wrappers', () => {

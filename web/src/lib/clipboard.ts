@@ -173,10 +173,29 @@ interface WalkContext {
   preservedInline: string[];
 }
 
+function appendSerialized(acc: string, next: string): string {
+  if (!acc || !next) return acc + next;
+  // Merge touching identical emphasis spans (e.g. `<em>foo</em><em>bar</em>` -> `*foobar*`,
+  // `<strong>a</strong><strong>b</strong>` -> `**ab**`, `<del>a</del><del>b</del>` -> `~~ab~~`)
+  // so concatenated closing+opening markers never create ambiguous runs like `*foo**bar*`.
+  for (const ch of ['*', '~'] as const) {
+    const endRun = countEdgeRun(acc, ch, true);
+    const startRun = countEdgeRun(next, ch, false);
+    if (endRun > 0 && endRun === startRun && (ch === '*' ? endRun <= 3 : endRun === 2)) {
+      const before = acc[acc.length - endRun - 1];
+      const after = next[startRun];
+      if (before && !/\s/.test(before) && after && !/\s/.test(after)) {
+        return acc.slice(0, acc.length - endRun) + next.slice(startRun);
+      }
+    }
+  }
+  return acc + next;
+}
+
 function serializeChildren(node: Node, ctx: WalkContext): string {
   let out = '';
   for (let child = node.firstChild; child; child = child.nextSibling) {
-    out += serializeNode(child, ctx);
+    out = appendSerialized(out, serializeNode(child, ctx));
   }
   return out;
 }
@@ -248,11 +267,11 @@ function serializeList(el: Element, ordered: boolean, ctx: WalkContext): string 
             flushPending(true);
             lines.push('', part, '');
           } else {
-            pendingInline += part;
+            pendingInline = appendSerialized(pendingInline, part);
           }
         }
       } else {
-        pendingInline += chunk;
+        pendingInline = appendSerialized(pendingInline, chunk);
       }
     }
 
