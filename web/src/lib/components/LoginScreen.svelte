@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from '../api';
+  import SignalLogo from './SignalLogo.svelte';
 
   interface Props {
     onSuccess: () => void;
@@ -31,13 +32,7 @@
 <div class="auth-wrap">
   <form class="auth-card" onsubmit={submit}>
     <div class="logo">
-      <svg viewBox="0 0 100 100" width="44" height="44" aria-hidden="true">
-        <circle cx="50" cy="50" r="44" fill="var(--accent)" />
-        <path
-          d="M30 48c0-11 9-20 20-20s20 9 20 20-9 20-20 20c-3 0-6-.7-9-2l-10 3 3-9c-2.5-3.3-4-7.5-4-12z"
-          fill="white"
-        />
-      </svg>
+      <SignalLogo size={52} />
     </div>
     <h1>Signal Web</h1>
     <p class="sub">Self-hosted encrypted Signal client</p>

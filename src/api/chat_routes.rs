@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::api::{AppState, api_error};
 use crate::db::ContactPublicView;
+use crate::events::ServerEvent;
 use crate::signal::StagedUpload;
 
 pub async fn list_conversations(State(state): State<Arc<AppState>>) -> Response {
@@ -78,7 +79,14 @@ pub async fn update_conversation(
         )
         .await
     {
-        Ok(Some(conv)) => Json(json!({ "conversation": conv })).into_response(),
+        Ok(Some(conv)) => {
+            state
+                .engine
+                .broadcast_event(ServerEvent::ConversationUpdated {
+                    conversation: conv.clone(),
+                });
+            Json(json!({ "conversation": conv })).into_response()
+        }
         Ok(None) => api_error(StatusCode::NOT_FOUND, "conversation not found").into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }

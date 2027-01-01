@@ -1,7 +1,8 @@
 // Signal Web Service Worker — handles background Web Push notifications (Helium, Chrome, Firefox, Safari)
 // even when all Signal Web tabs are closed.
 
-let activeChatState = { conversationId: null, visible: false };
+// Track active conversation per open window client so background tabs cannot clobber a focused tab.
+const activeChatByClientId = new Map();
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -14,10 +15,15 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   const data = event.data;
   if (data && data.type === 'active_chat') {
-    activeChatState = {
-      conversationId: data.conversation_id || null,
-      visible: Boolean(data.visible),
-    };
+    const clientId = event.source && 'id' in event.source ? event.source.id : '__default__';
+    if (data.visible && data.conversation_id) {
+      activeChatByClientId.set(clientId, {
+        conversationId: data.conversation_id,
+        visible: true,
+      });
+    } else {
+      activeChatByClientId.delete(clientId);
+    }
   }
 });
 
@@ -54,13 +60,22 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      const openIds = new Set(clients.map((c) => c.id));
+      for (const id of activeChatByClientId.keys()) {
+        if (id !== '__default__' && !openIds.has(id)) {
+          activeChatByClientId.delete(id);
+        }
+      }
+
       const isTest = payload.tag === 'sig-test';
       const viewingSameChat =
         !isTest &&
-        payload.conversation_id &&
-        activeChatState.visible &&
-        activeChatState.conversationId === payload.conversation_id &&
-        clients.some((c) => c.visibilityState === 'visible' && c.focused);
+        Boolean(payload.conversation_id) &&
+        clients.some((c) => {
+          if (c.visibilityState !== 'visible' || !c.focused) return false;
+          const state = activeChatByClientId.get(c.id) || activeChatByClientId.get('__default__');
+          return Boolean(state && state.visible && state.conversationId === payload.conversation_id);
+        });
 
       if (viewingSameChat) {
         return;
@@ -74,8 +89,8 @@ self.addEventListener('push', (event) => {
         body: payload.body,
         tag: payload.tag,
         renotify: true,
-        icon: '/icon.svg',
-        badge: '/icon.svg',
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
         timestamp: payload.timestamp_ms,
         data: {
           conversation_id: payload.conversation_id,

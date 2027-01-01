@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../api';
   import type { DeviceStatus } from '../types';
+  import SignalLogo from './SignalLogo.svelte';
 
   interface Props {
     status: DeviceStatus;
@@ -57,6 +58,9 @@
 
 <div class="link-wrap">
   <div class="link-card">
+    <div class="logo">
+      <SignalLogo size={52} />
+    </div>
     <h1>Link your Signal account</h1>
     <p class="sub">
       Links as a secondary device (just like Signal Desktop) with full
@@ -166,6 +170,10 @@
     flex-direction: column;
     gap: 1rem;
     text-align: center;
+  }
+  .logo {
+    display: flex;
+    justify-content: center;
   }
   h1 {
     margin: 0;
