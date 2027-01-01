@@ -1,24 +1,79 @@
 import { api } from './api';
-import type { PushPreviewMode } from './types';
+import {
+  NOTIFICATION_ICON_PATH,
+  evaluateLiveNotification,
+  isPushRegistrationFallbackError,
+  updateSharedActiveChat,
+  type NotificationMode,
+  type PushFallbackReason,
+  type StorageLike,
+} from './notifications';
+import type { ChatMessage, Conversation, PushPreviewMode } from './types';
+
+export type { NotificationMode, PushFallbackReason };
 
 export interface PushUiState {
   supported: boolean;
+  webPushSupported: boolean;
   permission: NotificationPermission | 'unsupported';
+  mode: NotificationMode;
   subscribed: boolean;
   endpoint: string | null;
   previewMode: PushPreviewMode;
+  fallbackReason: PushFallbackReason | null;
 }
 
 const PREVIEW_MODE_KEY = 'signal_web_push_preview_mode';
+const LIVE_ENABLED_KEY = 'signal_web_live_notifications_enabled';
+const FALLBACK_REASON_KEY = 'signal_web_live_notifications_reason';
+
+const TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+
+function safeLocalStorage(): StorageLike | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
 
 export function getSavedPreviewMode(): PushPreviewMode {
-  const v = localStorage.getItem(PREVIEW_MODE_KEY);
+  const v = safeLocalStorage()?.getItem(PREVIEW_MODE_KEY);
   if (v === 'sender_only' || v === 'generic') return v;
   return 'full';
 }
 
 export function savePreviewMode(mode: PushPreviewMode): void {
-  localStorage.setItem(PREVIEW_MODE_KEY, mode);
+  safeLocalStorage()?.setItem(PREVIEW_MODE_KEY, mode);
+}
+
+export function isLiveTabNotificationsEnabled(): boolean {
+  return safeLocalStorage()?.getItem(LIVE_ENABLED_KEY) === '1';
+}
+
+function getSavedFallbackReason(): PushFallbackReason | null {
+  const v = safeLocalStorage()?.getItem(FALLBACK_REASON_KEY);
+  if (v === 'push_service_unavailable' || v === 'push_unsupported') return v;
+  return null;
+}
+
+function setLiveTabNotifications(enabled: boolean, reason: PushFallbackReason | null = null): void {
+  const storage = safeLocalStorage();
+  if (!storage) return;
+  if (enabled) {
+    storage.setItem(LIVE_ENABLED_KEY, '1');
+    if (reason) {
+      storage.setItem(FALLBACK_REASON_KEY, reason);
+    } else {
+      storage.removeItem(FALLBACK_REASON_KEY);
+    }
+  } else {
+    storage.removeItem(LIVE_ENABLED_KEY);
+    storage.removeItem(FALLBACK_REASON_KEY);
+  }
 }
 
 function urlBase64ToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
@@ -43,17 +98,24 @@ function arrayBufferToBase64Url(buf: ArrayBuffer | null): string | null {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export function isPushSupported(): boolean {
+export function isNotificationSupported(): boolean {
+  return typeof window !== 'undefined' && 'Notification' in window;
+}
+
+export function isWebPushSupported(): boolean {
   return (
-    typeof window !== 'undefined' &&
+    isNotificationSupported() &&
     'serviceWorker' in navigator &&
-    'PushManager' in window &&
-    'Notification' in window
+    'PushManager' in window
   );
 }
 
+export function isPushSupported(): boolean {
+  return isWebPushSupported();
+}
+
 export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
-  if (!('serviceWorker' in navigator)) return null;
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
     return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
   } catch {
@@ -63,32 +125,83 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
 
 export async function getPushState(): Promise<PushUiState> {
   const previewMode = getSavedPreviewMode();
-  if (!isPushSupported()) {
+  const supported = isNotificationSupported();
+  const webPushSupported = isWebPushSupported();
+
+  if (!supported) {
     return {
       supported: false,
+      webPushSupported: false,
       permission: 'unsupported',
+      mode: 'off',
       subscribed: false,
       endpoint: null,
       previewMode,
+      fallbackReason: null,
     };
   }
+
   const permission = Notification.permission;
-  const reg = (await navigator.serviceWorker.getRegistration('/')) ?? (await registerServiceWorker());
-  if (!reg) {
-    return { supported: false, permission, subscribed: false, endpoint: null, previewMode };
-  }
-  try {
-    const sub = await reg.pushManager.getSubscription();
+  if (permission !== 'granted') {
     return {
       supported: true,
+      webPushSupported,
       permission,
-      subscribed: Boolean(sub),
-      endpoint: sub?.endpoint ?? null,
+      mode: 'off',
+      subscribed: false,
+      endpoint: null,
       previewMode,
+      fallbackReason: null,
     };
-  } catch {
-    return { supported: true, permission, subscribed: false, endpoint: null, previewMode };
   }
+
+  if (webPushSupported && !isLiveTabNotificationsEnabled()) {
+    try {
+      const reg =
+        (await navigator.serviceWorker.getRegistration('/')) ?? (await registerServiceWorker());
+      const sub = reg ? await reg.pushManager.getSubscription() : null;
+      if (sub) {
+        return {
+          supported: true,
+          webPushSupported: true,
+          permission,
+          mode: 'web_push',
+          subscribed: true,
+          endpoint: sub.endpoint,
+          previewMode,
+          fallbackReason: null,
+        };
+      }
+    } catch {
+      // Fall through to live_tab state check if PushManager is unavailable.
+    }
+  }
+
+  if (isLiveTabNotificationsEnabled()) {
+    return {
+      supported: true,
+      webPushSupported,
+      permission,
+      mode: 'live_tab',
+      subscribed: true,
+      endpoint: null,
+      previewMode,
+      fallbackReason:
+        getSavedFallbackReason() ??
+        (webPushSupported ? 'push_service_unavailable' : 'push_unsupported'),
+    };
+  }
+
+  return {
+    supported: true,
+    webPushSupported,
+    permission,
+    mode: 'off',
+    subscribed: false,
+    endpoint: null,
+    previewMode,
+    fallbackReason: null,
+  };
 }
 
 async function syncSubscriptionToServer(
@@ -111,22 +224,41 @@ async function syncSubscriptionToServer(
 
 /** Silently re-sync an already-granted browser push subscription with the server on app boot. */
 export async function syncExistingPushSubscription(): Promise<void> {
-  if (!isPushSupported() || Notification.permission !== 'granted') return;
+  if (!isWebPushSupported() || Notification.permission !== 'granted') return;
   try {
     const reg = (await registerServiceWorker()) ?? (await navigator.serviceWorker.ready);
     if (!reg) return;
     const sub = await reg.pushManager.getSubscription();
     if (!sub) return;
     await syncSubscriptionToServer(sub, getSavedPreviewMode());
+    setLiveTabNotifications(false);
   } catch {
     // Non-fatal on startup; user can re-enable in Settings.
   }
 }
 
+function activateLiveTabFallback(
+  previewMode: PushPreviewMode,
+  webPushSupported: boolean,
+  reason: PushFallbackReason
+): PushUiState {
+  setLiveTabNotifications(true, reason);
+  return {
+    supported: true,
+    webPushSupported,
+    permission: 'granted',
+    mode: 'live_tab',
+    subscribed: true,
+    endpoint: null,
+    previewMode,
+    fallbackReason: reason,
+  };
+}
+
 export async function enablePush(previewMode: PushPreviewMode): Promise<PushUiState> {
   savePreviewMode(previewMode);
-  if (!isPushSupported()) {
-    throw new Error('Web Push is not supported in this browser or context (HTTPS required)');
+  if (!isNotificationSupported()) {
+    throw new Error('Notifications are not supported in this browser or context (HTTPS required)');
   }
 
   const perm = await Notification.requestPermission();
@@ -138,89 +270,206 @@ export async function enablePush(previewMode: PushPreviewMode): Promise<PushUiSt
     );
   }
 
-  const reg = (await registerServiceWorker()) ?? (await navigator.serviceWorker.ready);
+  const webPushSupported = isWebPushSupported();
+  if (!webPushSupported) {
+    return activateLiveTabFallback(previewMode, false, 'push_unsupported');
+  }
+
+  const reg = (await registerServiceWorker()) ?? (await navigator.serviceWorker.ready.catch(() => null));
   if (!reg) {
-    throw new Error('Failed to register Service Worker (/sw.js)');
+    return activateLiveTabFallback(previewMode, true, 'push_unsupported');
   }
   await navigator.serviceWorker.ready;
 
   const cfg = await api.pushConfig();
   const appServerKey = urlBase64ToUint8Array(cfg.vapid_public_key);
 
-  let sub = await reg.pushManager.getSubscription();
-  if (sub) {
-    // Re-subscribe if VAPID key changed on the server.
-    const existingKey = sub.options?.applicationServerKey;
-    const existingB64 = existingKey ? arrayBufferToBase64Url(existingKey) : null;
-    if (existingB64 && existingB64 !== cfg.vapid_public_key) {
-      await sub.unsubscribe().catch(() => {});
-      sub = null;
+  let sub: PushSubscription | null = null;
+  let createdSub = false;
+  try {
+    sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      // Re-subscribe if VAPID key changed on the server.
+      const existingKey = sub.options?.applicationServerKey;
+      const existingB64 = existingKey ? arrayBufferToBase64Url(existingKey) : null;
+      if (existingB64 && existingB64 !== cfg.vapid_public_key) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
     }
-  }
 
-  if (!sub) {
-    try {
+    if (!sub) {
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: appServerKey,
       });
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Browser push registration failed (${detail}). In Helium, make sure Helium Services → Web Push is enabled in browser settings.`
-      );
+      createdSub = true;
     }
+  } catch (err) {
+    if (isPushRegistrationFallbackError(err)) {
+      return activateLiveTabFallback(previewMode, true, 'push_service_unavailable');
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Browser push registration failed (${detail})`);
   }
 
-  await syncSubscriptionToServer(sub, previewMode);
+  try {
+    await syncSubscriptionToServer(sub, previewMode);
+  } catch (err) {
+    if (createdSub) {
+      await sub.unsubscribe().catch(() => {});
+    }
+    throw err;
+  }
+  setLiveTabNotifications(false);
   return {
     supported: true,
+    webPushSupported: true,
     permission: 'granted',
+    mode: 'web_push',
     subscribed: true,
     endpoint: sub.endpoint,
     previewMode,
+    fallbackReason: null,
   };
 }
 
 export async function updatePushPreviewMode(previewMode: PushPreviewMode): Promise<void> {
-  savePreviewMode(previewMode);
-  if (!isPushSupported()) return;
-  const reg = await navigator.serviceWorker.getRegistration('/');
-  const sub = await reg?.pushManager.getSubscription();
-  if (sub) {
+  if (!isWebPushSupported()) {
+    savePreviewMode(previewMode);
+    return;
+  }
+  let sub: PushSubscription | null = null;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    sub = (await reg?.pushManager.getSubscription()) ?? null;
+  } catch {
+    // Browser has no working PushManager; save locally for live-tab mode.
+  }
+  if (sub && !isLiveTabNotificationsEnabled()) {
     await syncSubscriptionToServer(sub, previewMode);
   }
+  savePreviewMode(previewMode);
 }
 
 export async function disablePush(): Promise<PushUiState> {
   const previewMode = getSavedPreviewMode();
-  if (!isPushSupported()) {
+  const supported = isNotificationSupported();
+  const webPushSupported = isWebPushSupported();
+  setLiveTabNotifications(false);
+
+  if (!supported) {
     return {
       supported: false,
+      webPushSupported: false,
       permission: 'unsupported',
+      mode: 'off',
       subscribed: false,
       endpoint: null,
       previewMode,
+      fallbackReason: null,
     };
   }
-  const reg = await navigator.serviceWorker.getRegistration('/');
-  const sub = await reg?.pushManager.getSubscription();
-  if (sub) {
-    const endpoint = sub.endpoint;
-    await sub.unsubscribe().catch(() => {});
-    await api.pushUnsubscribe(endpoint).catch(() => {});
+
+  if (webPushSupported) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration('/');
+      const sub = await reg?.pushManager.getSubscription();
+      if (sub) {
+        const endpoint = sub.endpoint;
+        await sub.unsubscribe().catch(() => {});
+        await api.pushUnsubscribe(endpoint).catch(() => {});
+      }
+    } catch {
+      // Ignore PushManager errors when disabling.
+    }
   }
+
   return {
     supported: true,
+    webPushSupported,
     permission: Notification.permission,
+    mode: 'off',
     subscribed: false,
     endpoint: null,
     previewMode,
+    fallbackReason: null,
   };
 }
 
-export function notifySwActiveChat(conversationId: string | null, visible: boolean): void {
-  if (!('serviceWorker' in navigator)) return;
+export function sendLiveTabTestNotification(): void {
+  if (!isNotificationSupported()) {
+    throw new Error('Notifications are not supported in this browser');
+  }
+  if (Notification.permission !== 'granted') {
+    throw new Error('Notification permission is not granted');
+  }
+  const notif = new Notification('Signal Web', {
+    body: 'Live tab notifications are working!',
+    tag: 'sig-test',
+    icon: NOTIFICATION_ICON_PATH,
+  });
+  notif.onclick = () => {
+    window.focus();
+    notif.close();
+  };
+}
+
+export function dispatchLiveTabNotification(
+  message: ChatMessage,
+  conversation: Conversation | null | undefined,
+  activeConversationId: string | null,
+  onOpenConversation: (conversationId: string) => void
+): Promise<boolean> {
+  const run = (): boolean => {
+    const enabled =
+      isNotificationSupported() &&
+      Notification.permission === 'granted' &&
+      isLiveTabNotificationsEnabled();
+
+    const payload = evaluateLiveNotification({
+      enabled,
+      message,
+      conversation,
+      activeConversationId,
+      isVisible: typeof document !== 'undefined' && document.visibilityState === 'visible',
+      isFocused: typeof document !== 'undefined' && document.hasFocus(),
+      previewMode: getSavedPreviewMode(),
+      storage: safeLocalStorage(),
+    });
+
+    if (!payload) return false;
+
+    try {
+      const notif = new Notification(payload.title, {
+        body: payload.body,
+        tag: payload.tag,
+        icon: payload.icon,
+      });
+      notif.onclick = () => {
+        window.focus();
+        onOpenConversation(payload.conversationId);
+        notif.close();
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request('signal-web-live-notif-claim', () => run()).catch(() => run());
+  }
+  return Promise.resolve(run());
+}
+
+export function notifySwActiveChat(
+  conversationId: string | null,
+  visible: boolean,
+  focused = typeof document !== 'undefined' ? document.hasFocus() : false
+): void {
+  updateSharedActiveChat(TAB_ID, conversationId, visible, focused, safeLocalStorage());
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
   navigator.serviceWorker.controller?.postMessage({
     type: 'active_chat',
     conversation_id: conversationId,

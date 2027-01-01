@@ -5,6 +5,7 @@
     disablePush,
     enablePush,
     getPushState,
+    sendLiveTabTestNotification,
     updatePushPreviewMode,
     type PushUiState,
   } from '../push';
@@ -27,10 +28,13 @@
   let testingPush = $state(false);
   let pushState = $state<PushUiState>({
     supported: false,
+    webPushSupported: false,
     permission: 'unsupported',
+    mode: 'off',
     subscribed: false,
     endpoint: null,
     previewMode: 'full',
+    fallbackReason: null,
   });
 
   onMount(async () => {
@@ -42,13 +46,34 @@
     try {
       if (pushState.subscribed) {
         pushState = await disablePush();
-        onToast('Background push notifications disabled');
+        onToast('Notifications disabled');
       } else {
         pushState = await enablePush(pushState.previewMode);
-        onToast('Background push notifications enabled (works even when tabs are closed)');
+        if (pushState.mode === 'web_push') {
+          onToast('Background push notifications enabled (works even when tabs are closed)');
+        } else {
+          onToast('Live tab notifications enabled (works while Signal Web is open)');
+        }
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Push setup failed', true);
+      onToast(err instanceof Error ? err.message : 'Notification setup failed', true);
+      pushState = await getPushState();
+    } finally {
+      pushBusy = false;
+    }
+  }
+
+  async function retryBackgroundPush() {
+    pushBusy = true;
+    try {
+      pushState = await enablePush(pushState.previewMode);
+      if (pushState.mode === 'web_push') {
+        onToast('Upgraded to background push notifications (works when tabs are closed)');
+      } else {
+        onToast('Browser still has no push service — staying on open-tab notifications');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Background push retry failed', true);
       pushState = await getPushState();
     } finally {
       pushBusy = false;
@@ -56,6 +81,7 @@
   }
 
   async function onPreviewModeChange(e: Event) {
+    const prev = pushState.previewMode;
     const next = (e.currentTarget as HTMLSelectElement).value as PushPreviewMode;
     pushState = { ...pushState, previewMode: next };
     try {
@@ -64,6 +90,7 @@
         onToast('Notification preview setting updated');
       }
     } catch (err) {
+      pushState = { ...pushState, previewMode: prev };
       onToast(err instanceof Error ? err.message : 'Failed to update preview setting', true);
     }
   }
@@ -71,6 +98,11 @@
   async function sendTestPush() {
     testingPush = true;
     try {
+      if (pushState.mode === 'live_tab') {
+        sendLiveTabTestNotification();
+        onToast('Test notification sent');
+        return;
+      }
       const res = await api.pushTest(pushState.endpoint);
       const first = res.results[0];
       if (res.ok && first) {
@@ -80,7 +112,7 @@
         onToast(`Test push failed: ${msg}`, true);
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Test push failed', true);
+      onToast(err instanceof Error ? err.message : 'Test notification failed', true);
     } finally {
       testingPush = false;
     }
@@ -162,21 +194,29 @@
     <div class="push-box">
       <div class="push-top">
         <div>
-          <div class="push-title">Push Notifications</div>
+          <div class="push-title">Notifications</div>
           <div class="push-sub">
             {#if !pushState.supported}
               Not supported in this browser context
-            {:else if pushState.subscribed}
+            {:else if pushState.mode === 'web_push'}
               Active — works even when tabs are closed
+            {:else if pushState.mode === 'live_tab'}
+              Active while a tab is open — this browser disables background push services (like Ardia), so closed-tab alerts aren't available
             {:else if pushState.permission === 'denied'}
               Blocked in browser site settings
             {:else}
-              Off — enable to receive background alerts
+              Off — enable to receive message alerts
             {/if}
           </div>
         </div>
         <span class="push-pill" class:on={pushState.subscribed}>
-          {pushState.subscribed ? 'On' : 'Off'}
+          {#if pushState.mode === 'web_push'}
+            On
+          {:else if pushState.mode === 'live_tab'}
+            Open tab
+          {:else}
+            Off
+          {/if}
         </span>
       </div>
 
@@ -192,8 +232,8 @@
             {pushBusy
               ? 'Working…'
               : pushState.subscribed
-                ? 'Disable Push Notifications'
-                : 'Enable Push Notifications'}
+                ? 'Disable Notifications'
+                : 'Enable Notifications'}
           </button>
 
           <label class="preview-row">
@@ -216,7 +256,18 @@
               onclick={sendTestPush}
               disabled={testingPush}
             >
-              {testingPush ? 'Sending test push…' : 'Send test notification'}
+              {testingPush ? 'Sending test notification…' : 'Send test notification'}
+            </button>
+          {/if}
+
+          {#if pushState.mode === 'live_tab' && pushState.webPushSupported}
+            <button
+              type="button"
+              class="btn btn-subtle"
+              onclick={retryBackgroundPush}
+              disabled={pushBusy}
+            >
+              Retry background push
             </button>
           {/if}
         </div>
@@ -334,6 +385,10 @@
     border-radius: 8px;
     padding: 0.32rem 0.55rem;
     font-size: 0.82rem;
+  }
+  .btn-subtle {
+    font-size: 0.82rem;
+    color: var(--text-muted);
   }
   .btn-col {
     display: flex;

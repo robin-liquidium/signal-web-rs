@@ -3,6 +3,7 @@
   import { api, connectEvents } from './lib/api';
   import { extractDroppedFiles, isFileDrag, validateIncomingFiles } from './lib/files';
   import {
+    dispatchLiveTabNotification,
     notifySwActiveChat,
     registerServiceWorker,
     syncExistingPushSubscription,
@@ -14,6 +15,7 @@
   import ChatView, { type IncomingDropBatch } from './lib/components/ChatView.svelte';
   import NewChatModal from './lib/components/NewChatModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
+  import SignalLogo from './lib/components/SignalLogo.svelte';
 
   let auth = $state<AuthStatus | null>(null);
   let status = $state<DeviceStatus | null>(null);
@@ -233,13 +235,18 @@
       case 'message_updated':
         recordInflightEvent(ev.message.conversation_id, ev);
         applyMessageEvent(ev);
-        if (
-          ev.type === 'message_new' &&
-          ev.message.conversation_id === activeId &&
-          !ev.message.is_outgoing &&
-          document.visibilityState === 'visible'
-        ) {
-          api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
+        if (ev.type === 'message_new') {
+          if (
+            ev.message.conversation_id === activeId &&
+            !ev.message.is_outgoing &&
+            document.visibilityState === 'visible'
+          ) {
+            api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
+          }
+          const conv = conversations.find((c) => c.id === ev.message.conversation_id);
+          dispatchLiveTabNotification(ev.message, conv, activeId, (convId) => {
+            selectConversation(convId);
+          });
         }
         break;
       case 'message_deleted':
@@ -383,7 +390,7 @@
   }
 
   $effect(() => {
-    notifySwActiveChat(activeId, document.visibilityState === 'visible');
+    notifySwActiveChat(activeId, document.visibilityState === 'visible', document.hasFocus());
   });
 
   onMount(() => {
@@ -392,8 +399,11 @@
     applyTheme(saved ?? (prefersDark ? 'dark' : 'light'));
     bootstrap();
 
-    const onVisibility = () => {
-      notifySwActiveChat(activeId, document.visibilityState === 'visible');
+    const syncActivePresence = () => {
+      notifySwActiveChat(activeId, document.visibilityState === 'visible', document.hasFocus());
+    };
+    const clearActivePresence = () => {
+      notifySwActiveChat(null, false, false);
     };
     const onSwMessage = (ev: MessageEvent) => {
       const data = ev.data;
@@ -401,13 +411,26 @@
         selectConversation(data.conversation_id);
       }
     };
-    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', syncActivePresence);
+    window.addEventListener('focus', syncActivePresence);
+    window.addEventListener('blur', syncActivePresence);
+    window.addEventListener('pagehide', clearActivePresence);
+    const activeHeartbeat = setInterval(() => {
+      if (document.visibilityState === 'visible' && document.hasFocus() && activeId) {
+        notifySwActiveChat(activeId, true, true);
+      }
+    }, 25_000);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', onSwMessage);
     }
 
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(activeHeartbeat);
+      clearActivePresence();
+      document.removeEventListener('visibilitychange', syncActivePresence);
+      window.removeEventListener('focus', syncActivePresence);
+      window.removeEventListener('blur', syncActivePresence);
+      window.removeEventListener('pagehide', clearActivePresence);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', onSwMessage);
       }
@@ -561,10 +584,9 @@
       {:else}
         <div class="empty-chat" class:drag-hint={windowDraggingFiles}>
           <div class="empty-inner">
-            <svg class="empty-logo" width="56" height="56" viewBox="0 0 100 100" aria-hidden="true">
-              <circle cx="50" cy="50" r="44" fill="var(--accent)" opacity="0.16" />
-              <path d="M30 48c0-11 9-20 20-20s20 9 20 20-9 20-20 20c-3 0-6-.7-9-2l-10 3 3-9c-2.5-3.3-4-7.5-4-12z" fill="var(--accent)" />
-            </svg>
+            <div class="empty-logo">
+              <SignalLogo size={60} />
+            </div>
             {#if windowDraggingFiles}
               <h2>Drop onto a chat</h2>
               <p>Drop files onto a conversation in the sidebar, or open a chat first.</p>
@@ -644,6 +666,11 @@
     background: color-mix(in srgb, var(--accent) 8%, var(--bg));
     outline: 2px dashed var(--accent);
     outline-offset: -12px;
+  }
+  .empty-logo {
+    display: flex;
+    justify-content: center;
+    margin-bottom: 0.75rem;
   }
   .empty-inner h2 {
     margin: 0 0 0.35rem;
