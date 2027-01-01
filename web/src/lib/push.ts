@@ -335,18 +335,13 @@ export async function enablePush(previewMode: PushPreviewMode): Promise<PushUiSt
 }
 
 export async function updatePushPreviewMode(previewMode: PushPreviewMode): Promise<void> {
-  if (!isWebPushSupported()) {
+  if (!isWebPushSupported() || isLiveTabNotificationsEnabled()) {
     savePreviewMode(previewMode);
     return;
   }
-  let sub: PushSubscription | null = null;
-  try {
-    const reg = await navigator.serviceWorker.getRegistration('/');
-    sub = (await reg?.pushManager.getSubscription()) ?? null;
-  } catch {
-    // Browser has no working PushManager; save locally for live-tab mode.
-  }
-  if (sub && !isLiveTabNotificationsEnabled()) {
+  const reg = await navigator.serviceWorker.getRegistration('/');
+  const sub = (await reg?.pushManager.getSubscription()) ?? null;
+  if (sub) {
     await syncSubscriptionToServer(sub, previewMode);
   }
   savePreviewMode(previewMode);
@@ -356,9 +351,9 @@ export async function disablePush(): Promise<PushUiState> {
   const previewMode = getSavedPreviewMode();
   const supported = isNotificationSupported();
   const webPushSupported = isWebPushSupported();
-  setLiveTabNotifications(false);
 
   if (!supported) {
+    setLiveTabNotifications(false);
     return {
       supported: false,
       webPushSupported: false,
@@ -371,20 +366,31 @@ export async function disablePush(): Promise<PushUiState> {
     };
   }
 
+  if (isLiveTabNotificationsEnabled()) {
+    setLiveTabNotifications(false);
+    return {
+      supported: true,
+      webPushSupported,
+      permission: Notification.permission,
+      mode: 'off',
+      subscribed: false,
+      endpoint: null,
+      previewMode,
+      fallbackReason: null,
+    };
+  }
+
   if (webPushSupported) {
-    try {
-      const reg = await navigator.serviceWorker.getRegistration('/');
-      const sub = await reg?.pushManager.getSubscription();
-      if (sub) {
-        const endpoint = sub.endpoint;
-        await sub.unsubscribe().catch(() => {});
-        await api.pushUnsubscribe(endpoint).catch(() => {});
-      }
-    } catch {
-      // Ignore PushManager errors when disabling.
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    const sub = await reg?.pushManager.getSubscription();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe().catch(() => {});
+      await api.pushUnsubscribe(endpoint).catch(() => {});
     }
   }
 
+  setLiveTabNotifications(false);
   return {
     supported: true,
     webPushSupported,
@@ -474,7 +480,7 @@ export async function sendLiveTabTestNotification(): Promise<void> {
 export function dispatchLiveTabNotification(
   message: ChatMessage,
   conversation: Conversation | null | undefined,
-  activeConversationId: string | null,
+  getActiveConversationId: () => string | null,
   onOpenConversation: (conversationId: string) => void
 ): Promise<boolean> {
   const claimAndBuild = () => {
@@ -487,7 +493,7 @@ export function dispatchLiveTabNotification(
       enabled,
       message,
       conversation,
-      activeConversationId,
+      activeConversationId: getActiveConversationId(),
       isVisible: typeof document !== 'undefined' && document.visibilityState === 'visible',
       isFocused: typeof document !== 'undefined' && document.hasFocus(),
       previewMode: getSavedPreviewMode(),

@@ -244,7 +244,7 @@
             api.markRead(ev.message.conversation_id, ev.message.sender_aci, [ev.message.timestamp_ms]).catch(() => {});
           }
           const conv = conversations.find((c) => c.id === ev.message.conversation_id);
-          dispatchLiveTabNotification(ev.message, conv, activeId, (convId) => {
+          dispatchLiveTabNotification(ev.message, conv, () => activeId, (convId) => {
             selectConversation(convId);
           });
         }
