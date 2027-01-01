@@ -11,7 +11,8 @@ use serde_json::json;
 
 use crate::api::{AppState, api_error};
 use crate::db::ContactPublicView;
-use crate::signal::{ServerEvent, StagedUpload};
+use crate::events::ServerEvent;
+use crate::signal::StagedUpload;
 
 pub async fn list_conversations(State(state): State<Arc<AppState>>) -> Response {
     match state.db.list_conversations().await {
