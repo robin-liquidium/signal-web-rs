@@ -397,22 +397,78 @@ export async function disablePush(): Promise<PushUiState> {
   };
 }
 
-export function sendLiveTabTestNotification(): void {
+interface ExtendedNotificationOptions extends NotificationOptions {
+  renotify?: boolean;
+}
+
+async function showBrowserNotification(
+  title: string,
+  opts: {
+    body: string;
+    tag: string;
+    icon: string;
+    conversationId: string | null;
+    timestampMs?: number;
+  },
+  onDirectClick?: () => void
+): Promise<boolean> {
+  const targetUrl = opts.conversationId
+    ? `/?chat=${encodeURIComponent(opts.conversationId)}`
+    : '/';
+
+  // Prefer ServiceWorkerRegistration.showNotification() when a SW is registered:
+  // works on both desktop (including Ardia) and mobile browsers where `new Notification()` throws.
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration('/');
+      if (reg && reg.active && typeof reg.showNotification === 'function') {
+        const swOptions: ExtendedNotificationOptions = {
+          body: opts.body,
+          tag: opts.tag,
+          renotify: true,
+          icon: opts.icon,
+          badge: NOTIFICATION_ICON_PATH,
+          data: {
+            conversation_id: opts.conversationId,
+            url: targetUrl,
+          },
+        };
+        await reg.showNotification(title, swOptions);
+        return true;
+      }
+    } catch {
+      // Fall back to direct Notification constructor below.
+    }
+  }
+
+  const directOptions: ExtendedNotificationOptions = {
+    body: opts.body,
+    tag: opts.tag,
+    renotify: true,
+    icon: opts.icon,
+  };
+  const notif = new Notification(title, directOptions);
+  notif.onclick = () => {
+    window.focus();
+    onDirectClick?.();
+    notif.close();
+  };
+  return true;
+}
+
+export async function sendLiveTabTestNotification(): Promise<void> {
   if (!isNotificationSupported()) {
     throw new Error('Notifications are not supported in this browser');
   }
   if (Notification.permission !== 'granted') {
     throw new Error('Notification permission is not granted');
   }
-  const notif = new Notification('Signal Web', {
+  await showBrowserNotification('Signal Web', {
     body: 'Live tab notifications are working!',
     tag: 'sig-test',
     icon: NOTIFICATION_ICON_PATH,
+    conversationId: null,
   });
-  notif.onclick = () => {
-    window.focus();
-    notif.close();
-  };
 }
 
 export function dispatchLiveTabNotification(
@@ -421,13 +477,13 @@ export function dispatchLiveTabNotification(
   activeConversationId: string | null,
   onOpenConversation: (conversationId: string) => void
 ): Promise<boolean> {
-  const run = (): boolean => {
+  const claimAndBuild = () => {
     const enabled =
       isNotificationSupported() &&
       Notification.permission === 'granted' &&
       isLiveTabNotificationsEnabled();
 
-    const payload = evaluateLiveNotification({
+    return evaluateLiveNotification({
       enabled,
       message,
       conversation,
@@ -437,30 +493,35 @@ export function dispatchLiveTabNotification(
       previewMode: getSavedPreviewMode(),
       storage: safeLocalStorage(),
     });
+  };
 
+  const acquire =
+    typeof navigator !== 'undefined' &&
+    navigator.locks &&
+    typeof navigator.locks.request === 'function'
+      ? navigator.locks
+          .request('signal-web-live-notif-claim', () => claimAndBuild())
+          .catch(() => claimAndBuild())
+      : Promise.resolve(claimAndBuild());
+
+  return acquire.then(async (payload) => {
     if (!payload) return false;
-
     try {
-      const notif = new Notification(payload.title, {
-        body: payload.body,
-        tag: payload.tag,
-        icon: payload.icon,
-      });
-      notif.onclick = () => {
-        window.focus();
-        onOpenConversation(payload.conversationId);
-        notif.close();
-      };
-      return true;
+      return await showBrowserNotification(
+        payload.title,
+        {
+          body: payload.body,
+          tag: payload.tag,
+          icon: payload.icon,
+          conversationId: payload.conversationId,
+          timestampMs: payload.timestampMs,
+        },
+        () => onOpenConversation(payload.conversationId)
+      );
     } catch {
       return false;
     }
-  };
-
-  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
-    return navigator.locks.request('signal-web-live-notif-claim', () => run()).catch(() => run());
-  }
-  return Promise.resolve(run());
+  });
 }
 
 export function notifySwActiveChat(

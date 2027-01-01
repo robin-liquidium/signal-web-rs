@@ -99,7 +99,7 @@
     testingPush = true;
     try {
       if (pushState.mode === 'live_tab') {
-        sendLiveTabTestNotification();
+        await sendLiveTabTestNotification();
         onToast('Test notification sent');
         return;
       }

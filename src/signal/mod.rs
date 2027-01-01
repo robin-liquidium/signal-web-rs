@@ -235,6 +235,10 @@ impl SignalEngineHandle {
         self.events_tx.subscribe()
     }
 
+    pub fn broadcast_event(&self, event: ServerEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
     pub async fn start_link(&self, device_name: Option<String>) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -2103,13 +2107,13 @@ async fn process_data_message(
     }
     ctx.app_db.refresh_conversation_preview(conv_id).await?;
 
-    if let Some(view) = ctx.app_db.get_message(&msg_id).await? {
-        let _ = ctx.events_tx.send(ServerEvent::MessageNew { message: view });
-    }
     if let Some(conv) = ctx.app_db.get_conversation(conv_id).await? {
         let _ = ctx
             .events_tx
             .send(ServerEvent::ConversationUpdated { conversation: conv });
+    }
+    if let Some(view) = ctx.app_db.get_message(&msg_id).await? {
+        let _ = ctx.events_tx.send(ServerEvent::MessageNew { message: view });
     }
 
     Ok(())
